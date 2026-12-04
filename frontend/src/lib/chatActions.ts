@@ -907,7 +907,14 @@ function normalizeRawAction(
   }
 }
 
-function deduplicateSharedBoundaryActions(
+function sameSegmentIdSet(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  const sortedA = [...a].sort();
+  const sortedB = [...b].sort();
+  return sortedA.every((id, idx) => id === sortedB[idx]);
+}
+
+function deduplicateTimelineActions(
   actions: ChatTimelineAction[],
   segments: ChatSegmentContext[],
   joinedVideos: JoinedVideoClip[]
@@ -915,7 +922,63 @@ function deduplicateSharedBoundaryActions(
   const result: ChatTimelineAction[] = [];
 
   for (const action of actions) {
-    if (action.type !== "adjust_boundary") {
+    if (action.type === "merge_segments") {
+      const duplicateIdx = result.findIndex(
+        (prev) => prev.type === "merge_segments" && sameSegmentIdSet(prev.segmentIds, action.segmentIds)
+      );
+      if (duplicateIdx >= 0) {
+        const existing = result[duplicateIdx];
+        if (existing.type === "merge_segments" && !existing.newTopic && action.newTopic) {
+          result[duplicateIdx] = { ...existing, newTopic: action.newTopic };
+        }
+        continue;
+      }
+      result.push(action);
+      continue;
+    }
+
+    if (action.type === "split_segment") {
+      const duplicateIdx = result.findIndex(
+        (prev) =>
+          prev.type === "split_segment" &&
+          prev.segmentId === action.segmentId &&
+          Math.abs(prev.splitTime - action.splitTime) < 0.05
+      );
+      if (duplicateIdx >= 0) {
+        const existing = result[duplicateIdx];
+        if (existing.type === "split_segment") {
+          result[duplicateIdx] = {
+            ...existing,
+            firstTopic: existing.firstTopic || action.firstTopic,
+            secondTopic: existing.secondTopic || action.secondTopic,
+          };
+        }
+        continue;
+      }
+      result.push(action);
+      continue;
+    }
+
+    if (action.type === "delete_segment") {
+      const hasDuplicate = result.some(
+        (prev) => prev.type === "delete_segment" && prev.segmentId === action.segmentId
+      );
+      if (hasDuplicate) continue;
+      result.push(action);
+      continue;
+    }
+
+    if (action.type === "rename_segment") {
+      const duplicateIdx = result.findIndex(
+        (prev) => prev.type === "rename_segment" && prev.segmentId === action.segmentId
+      );
+      if (duplicateIdx >= 0) {
+        const existing = result[duplicateIdx];
+        if (existing.type === "rename_segment" && action.newTopic.trim()) {
+          result[duplicateIdx] = { ...existing, newTopic: action.newTopic };
+        }
+        continue;
+      }
       result.push(action);
       continue;
     }
@@ -1031,7 +1094,7 @@ export function parseChatActionsResponse(
     }
   }
 
-  const actions = deduplicateSharedBoundaryActions(
+  const actions = deduplicateTimelineActions(
     rawValidActions,
     segments,
     options.joinedVideos || []
@@ -1174,7 +1237,7 @@ export function parseGroqChatMessage(
     }
   }
 
-  const dedupedActions = deduplicateSharedBoundaryActions(
+  const dedupedActions = deduplicateTimelineActions(
     combinedActions,
     segments,
     options.joinedVideos || []

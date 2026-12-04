@@ -406,6 +406,126 @@ describe("parseChatActionsResponse", () => {
     assert.equal(crossVid.actions.length, 0);
     assert.match(crossVid.rejectedReasons[0], /hai video khác nhau/i);
   });
+
+  it("deduplicates duplicate merge_segments, split_segment, delete_segment, and rename_segment actions", () => {
+    const segments = makeSegments();
+
+    // 1. Duplicate merge_segments (e.g., leaked content block + duplicate tool_call, upgrading missing newTopic)
+    const dupMerge = parseGroqChatMessage(
+      {
+        content:
+          'Đề xuất\n```autocut-actions\n[{"type":"merge_segments","fromIndex":1,"toIndex":2}]\n```',
+        tool_calls: [
+          {
+            id: "call_m2",
+            type: "function",
+            function: {
+              name: "timeline_actions",
+              arguments: JSON.stringify({
+                confirm: true,
+                actions: [
+                  { type: "merge_segments", indices: [1, 2], newTopic: "Giới thiệu & Cài đặt" },
+                ],
+              }),
+            },
+          },
+        ],
+      },
+      segments,
+      { totalDuration: 160 }
+    );
+    assert.equal(dupMerge.actions.length, 1);
+    if (dupMerge.actions[0].type === "merge_segments") {
+      assert.equal(dupMerge.actions[0].newTopic, "Giới thiệu & Cài đặt");
+    }
+    const mergedApplied = applyChatActions(segments, dupMerge.actions, { totalDuration: 160 });
+    assert.equal(mergedApplied.ok, true);
+
+    // 2. Duplicate split_segment on same segment within 0.05s (and distinct split times preserved)
+    const dupSplit = parseGroqChatMessage(
+      {
+        content: null,
+        tool_calls: [
+          {
+            id: "call_s1",
+            type: "function",
+            function: {
+              name: "timeline_actions",
+              arguments: JSON.stringify({
+                confirm: true,
+                actions: [
+                  { type: "split_segment", segmentIndex: 1, splitTime: 15.0 },
+                  {
+                    type: "split_segment",
+                    segmentIndex: 1,
+                    splitTime: 15.02,
+                    firstTopic: "Phần A",
+                    secondTopic: "Phần B",
+                  },
+                ],
+              }),
+            },
+          },
+        ],
+      },
+      segments,
+      { totalDuration: 160 }
+    );
+    assert.equal(dupSplit.actions.length, 1);
+    if (dupSplit.actions[0].type === "split_segment") {
+      assert.equal(dupSplit.actions[0].firstTopic, "Phần A");
+      assert.equal(dupSplit.actions[0].secondTopic, "Phần B");
+    }
+    const splitApplied = applyChatActions(segments, dupSplit.actions, { totalDuration: 160 });
+    assert.equal(splitApplied.ok, true);
+
+    const distinctSplits = parseChatActionsResponse(
+      'Đề xuất\n```autocut-actions\n[{"type":"split_segment","segmentIndex":2,"splitTime":45},{"type":"split_segment","segmentIndex":2,"splitTime":65}]\n```',
+      segments,
+      { totalDuration: 160 }
+    );
+    assert.equal(distinctSplits.actions.length, 2);
+
+    // 3. Duplicate delete_segment on same segmentId vs distinct segments
+    const dupDelete = parseChatActionsResponse(
+      'Đề xuất\n```autocut-actions\n[{"type":"delete_segment","segmentIndex":2},{"type":"delete_segment","segmentIndex":2},{"type":"delete_segment","segmentIndex":3}]\n```',
+      segments,
+      { totalDuration: 160 }
+    );
+    assert.equal(dupDelete.actions.length, 2);
+    const deleteApplied = applyChatActions(segments, dupDelete.actions, { totalDuration: 160 });
+    assert.equal(deleteApplied.ok, true);
+
+    // 4. Duplicate rename_segment on same segmentId vs distinct segments
+    const dupRename = parseGroqChatMessage(
+      {
+        content: null,
+        tool_calls: [
+          {
+            id: "call_r1",
+            type: "function",
+            function: {
+              name: "timeline_actions",
+              arguments: JSON.stringify({
+                confirm: true,
+                actions: [
+                  { type: "rename_segment", segmentIndex: 1, newTopic: "Tên cũ nháp" },
+                  { type: "rename_segment", segmentIndex: 1, newTopic: "Mở đầu mới" },
+                  { type: "rename_segment", segmentIndex: 2, newTopic: "Cài đặt môi trường" },
+                ],
+              }),
+            },
+          },
+        ],
+      },
+      segments,
+      { totalDuration: 160 }
+    );
+    assert.equal(dupRename.actions.length, 2);
+    if (dupRename.actions[0].type === "rename_segment") {
+      assert.equal(dupRename.actions[0].newTopic, "Mở đầu mới");
+    }
+  });
 });
 
 describe("classifyConfirmationIntent", () => {
