@@ -29,6 +29,7 @@ import {
   reconcileSelectedSegmentIds,
 } from "@/lib/mergeSelection";
 import { clearAllTimerRefs } from "@/lib/timerManager";
+import { loadSidebarVisibility, saveSidebarVisibility } from "@/lib/sidebarVisibility";
 import { recordAnalysisSpeedSample } from "@/lib/analysisProgress";
 import { useSmoothAnalysisProgress } from "@/lib/useSmoothAnalysisProgress";
 import { RATE_LIMITED_EVENT, type RateLimitError } from "@/lib/rateLimitFeedback";
@@ -339,6 +340,8 @@ export default function Home() {
 
   // Theme background color state (Hỗ trợ hơn 16 màu sáng & tối)
   const [themeBgColor, setThemeBgColor] = useState<string>(DEFAULT_BG_COLOR);
+  const [isSidebarVisible, setIsSidebarVisible] = useState<boolean>(true);
+  const [isLibraryVisible, setIsLibraryVisible] = useState<boolean>(true);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -351,7 +354,26 @@ export default function Home() {
       } catch {
         // ignore
       }
+      const vis = loadSidebarVisibility();
+      setIsSidebarVisible(vis.sidebarVisible);
+      setIsLibraryVisible(vis.libraryVisible);
     }
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setIsSidebarVisible((prev) => {
+      const next = !prev;
+      saveSidebarVisibility("sidebar", next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleLibrary = useCallback(() => {
+    setIsLibraryVisible((prev) => {
+      const next = !prev;
+      saveSidebarVisibility("library", next);
+      return next;
+    });
   }, []);
 
   const showToast = useCallback((type: "success" | "error" | "info", message: string) => {
@@ -2241,6 +2263,10 @@ export default function Home() {
         isDemo={isDemo}
         themeColor={themeBgColor}
         selectedExportCount={validCheckedTimelineIds.length}
+        isSidebarVisible={isSidebarVisible}
+        isLibraryVisible={isLibraryVisible}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleLibrary={activeTab === "studio" ? handleToggleLibrary : undefined}
         onThemeColorChange={handleThemeColorChange}
         onRefreshFromBackend={handleRefreshFromBackend}
         onExport={handleExportJson}
@@ -2257,9 +2283,11 @@ export default function Home() {
         {/* Left Icon Sidebar (giữ ngoài cùng bên trái) */}
         <StudioSidebar
           activeTab={activeTab}
+          isVisible={isSidebarVisible}
           onTabChange={setActiveTab}
           onOpenTranscriptDrawer={() => setIsTranscriptOpen(true)}
           onOpenVideoLibrary={() => setIsLibraryOpen(true)}
+          onToggleVisibility={handleToggleSidebar}
         />
 
         {/* Content View Switcher */}
@@ -2272,8 +2300,10 @@ export default function Home() {
               videos={libraryCards}
               currentSegments={data.segments}
               activeSegmentId={activeSegmentId}
+              isVisible={isLibraryVisible}
               onSelectVideo={handleSelectLibraryCard}
               onAppendVideo={handleAppendVideoToTimeline}
+              onToggleVisibility={handleToggleLibrary}
               onSelectSegment={(seg) => {
                 setActiveSegmentId(seg.id);
                 handleSeek(seg.start);
