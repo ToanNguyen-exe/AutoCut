@@ -424,7 +424,7 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
                       ) : st.status === "error" ? (
                         <AlertCircle className="w-4 h-4 text-rose-500" />
                       ) : (
-                        <div className="w-4 h-4 rounded-full border border-slate-300 flex items-center justify-center text-[10px] text-slate-400 font-bold">
+                        <div className="w-5 h-5 rounded-full border border-slate-300 flex items-center justify-center text-[10px] text-slate-400 font-bold">
                           {i + 1}
                         </div>
                       )}
