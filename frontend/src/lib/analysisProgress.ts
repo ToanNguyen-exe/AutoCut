@@ -443,3 +443,81 @@ export function markActiveStepError(steps: AnalysisProgressStep[]): AnalysisProg
     return step;
   });
 }
+
+/**
+ * Tạo mã phiên theo dõi tiến độ an toàn khớp quy ước backend (`^[a-zA-Z0-9-]{8,64}$`).
+ */
+export function createAnalyzeProgressId(): string {
+  const cryptoObj = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  const timePart = Date.now().toString(36);
+  const randPart = Math.random().toString(36).slice(2, 12);
+  return `prog-${timePart}-${randPart}`;
+}
+
+/**
+ * Quy đổi phần trăm cục bộ (0..100%) mà Python/Backend báo cho 1 clip vào đúng
+ * dải `[range.start, range.end]` trên tổng thanh tiến độ (hỗ trợ cả 1 video lẫn nhiều video nối tiếp).
+ */
+export function mapClipServerProgressToOverall(
+  clipPercent: number,
+  clipRange: ClipProgressRange,
+  clipStageEnd?: number,
+  serverStage?: string | null
+): { percent: number; stageEnd: number } {
+  const span = Math.max(0, clipRange.end - clipRange.start);
+  const safeClipPct = clamp(Number.isFinite(clipPercent) ? clipPercent : 0, 0, 100);
+
+  const stageKey = (serverStage || "").trim().toLowerCase() as ServerStageId;
+  const fallbackEnd =
+    stageKey in F10_STAGE_RANGES ? F10_STAGE_RANGES[stageKey][1] : 100;
+  const rawClipEnd =
+    typeof clipStageEnd === "number" && Number.isFinite(clipStageEnd)
+      ? clamp(clipStageEnd, safeClipPct, 100)
+      : Math.max(safeClipPct, fallbackEnd);
+
+  const mappedPercent = Number(
+    clamp(clipRange.start + (span * safeClipPct) / 100, 0, MAX_RUNNING_PERCENT).toFixed(2)
+  );
+  const mappedStageEnd = Number(
+    clamp(clipRange.start + (span * rawClipEnd) / 100, mappedPercent, MAX_RUNNING_PERCENT).toFixed(2)
+  );
+  return { percent: mappedPercent, stageEnd: mappedStageEnd };
+}
+
+export interface ServerProgressAnchor {
+  percent: number;
+  stage: string | null;
+  stageEnd?: number;
+  message: string;
+  receivedAtMs: number;
+}
+
+/**
+ * Hợp nhất mốc tiến độ mới từ server vào anchor hiện hành.
+ * Nếu `percent`/`stage`/`stageEnd` không tiến thêm (vd: nhịp heartbeat 5s khi LLM đang nghĩ),
+ * giữ nguyên `receivedAtMs` cũ để Sub-stage Creep tiếp tục bò mượt thay vì bị reset về 0.
+ */
+export function mergeServerAnchor(
+  prev: ServerProgressAnchor | null,
+  update: { stage?: string | null; percent: number; stageEnd?: number; message?: string },
+  nowMs: number
+): ServerProgressAnchor {
+  const nextStage = update.stage ?? null;
+  const safePercent = Number.isFinite(update.percent) ? update.percent : prev?.percent ?? 0;
+  const sameOrLower =
+    prev !== null &&
+    safePercent <= prev.percent &&
+    nextStage === prev.stage &&
+    update.stageEnd === prev.stageEnd;
+
+  return {
+    percent: sameOrLower ? prev.percent : safePercent,
+    stage: nextStage,
+    stageEnd: update.stageEnd,
+    message: update.message || prev?.message || "",
+    receivedAtMs: sameOrLower ? prev.receivedAtMs : nowMs,
+  };
+}

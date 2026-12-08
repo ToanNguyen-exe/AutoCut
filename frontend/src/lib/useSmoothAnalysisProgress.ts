@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   type AnalysisProgressStep,
   type AnalysisStageId,
+  type ServerProgressAnchor,
   buildStepsForStage,
   computeAnalysisProgressSnapshot,
   computeHybridTargetPercent,
@@ -12,6 +13,7 @@ import {
   formatElapsedClock,
   loadAnalysisSpeedRate,
   markActiveStepError,
+  mergeServerAnchor,
   normalizeServerStage,
   stepDisplayPercent,
 } from "./analysisProgress";
@@ -50,14 +52,6 @@ export interface SmoothAnalysisProgressController extends SmoothAnalysisProgress
 
 type ProgressPhase = "idle" | "running" | "finishing" | "completed" | "error";
 
-interface ServerAnchor {
-  percent: number;
-  stage: string | null;
-  stageEnd?: number;
-  message: string;
-  receivedAtMs: number;
-}
-
 const COMMIT_DELTA_THRESHOLD = 0.25;
 const FINISH_HOLD_MS = 380;
 const FINISH_HIDDEN_TAB_TIMEOUT_MS = 650;
@@ -88,7 +82,7 @@ export function useSmoothAnalysisProgress(): SmoothAnalysisProgressController {
   const activeClipIndexRef = useRef<number>(0);
   const forceRefreshRef = useRef<boolean>(false);
   const speedRateRef = useRef<number>(loadAnalysisSpeedRate(null));
-  const serverAnchorRef = useRef<ServerAnchor | null>(null);
+  const serverAnchorRef = useRef<ServerProgressAnchor | null>(null);
 
   const targetPercentRef = useRef<number>(0);
   const displayPercentRef = useRef<number>(0);
@@ -318,18 +312,13 @@ export function useSmoothAnalysisProgress(): SmoothAnalysisProgressController {
   const reportServerProgress = useCallback((update: ServerProgressUpdate) => {
     if (phaseRef.current !== "running") return;
     const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
-    serverAnchorRef.current = {
-      percent: update.percent,
-      stage: update.stage ?? null,
-      stageEnd: update.stageEnd,
-      message: update.message || "",
-      receivedAtMs: nowMs,
-    };
+    const merged = mergeServerAnchor(serverAnchorRef.current, update, nowMs);
+    serverAnchorRef.current = merged;
     targetPercentRef.current = computeHybridTargetPercent({
-      serverPercent: update.percent,
-      serverStage: update.stage,
-      serverStageEnd: update.stageEnd,
-      sinceServerEventSec: 0,
+      serverPercent: merged.percent,
+      serverStage: merged.stage,
+      serverStageEnd: merged.stageEnd,
+      sinceServerEventSec: Math.max(0, (nowMs - merged.receivedAtMs) / 1000),
       previousTarget: targetPercentRef.current,
     });
   }, []);

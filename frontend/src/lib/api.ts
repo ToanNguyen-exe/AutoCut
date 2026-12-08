@@ -1,5 +1,5 @@
 import type { SegmentsData, Segment, TranscriptData } from "@/types";
-import { API_BASE, apiFetch, requestAuthTicket } from "./http.ts";
+import { API_BASE, apiFetch, getAccessToken, requestAuthTicket } from "./http.ts";
 
 export { API_BASE };
 
@@ -652,6 +652,7 @@ export async function analyzeVideoBackend(payload: {
   duration: number;
   force?: boolean;
   url?: string;
+  progressId?: string;
 }): Promise<ApiResponse<AnalyzeResponse>> {
   try {
     const requestBody: {
@@ -661,6 +662,7 @@ export async function analyzeVideoBackend(payload: {
       force: boolean;
       hash?: string;
       url?: string;
+      progressId?: string;
     } = {
       videoName: payload.videoName,
       lesson: payload.lesson,
@@ -672,6 +674,9 @@ export async function analyzeVideoBackend(payload: {
     }
     if (payload.url) {
       requestBody.url = payload.url;
+    }
+    if (payload.progressId) {
+      requestBody.progressId = payload.progressId;
     }
 
     const res = await apiFetch(`${API_BASE}/analyze`, {
@@ -715,6 +720,9 @@ export interface AnalyzeWithAutoSyncOptions {
   hash?: string;
   force?: boolean;
   url?: string;
+  progressId?: string;
+  createProgressId?: () => string;
+  onProgressSession?: (progressId: string) => void;
   getLocalBlob?: () => Promise<Blob | null>;
   analyzeFn?: typeof analyzeVideoBackend;
   uploadFn?: typeof uploadVideoFile;
@@ -738,7 +746,8 @@ function isMissingBackendMediaError(res: ApiResponse<AnalyzeResponse>): boolean 
 
 /**
  * Gọi /api/video/analyze; nếu Backend thiếu tệp vật lý trong uploads/ nhưng trình duyệt
- * còn giữ video trong IndexedDB, tự động đồng bộ qua /api/video/upload-sample rồi thử lại 1 lần.
+ * còn giữ video trong IndexedDB, tự động đồng bộ qua /api/video/upload-sample rồi thử lại 1 lần
+ * (kèm xoay sang `progressId` mới và kích hoạt lại kênh SSE cho lượt thử lại).
  */
 export async function analyzeVideoWithAutoSync(
   options: AnalyzeWithAutoSyncOptions
@@ -748,14 +757,20 @@ export async function analyzeVideoWithAutoSync(
   const serverUrl =
     options.url && !options.url.startsWith("blob:") ? options.url : undefined;
 
-  const firstRes = await analyzeFn({
+  const firstProgressId = options.progressId ?? options.createProgressId?.();
+  const firstPromise = analyzeFn({
     videoName: options.videoName,
     lesson: options.lesson,
     duration: options.duration,
     hash: options.hash,
     force: options.force,
     url: serverUrl,
+    progressId: firstProgressId,
   });
+  if (firstProgressId) {
+    options.onProgressSession?.(firstProgressId);
+  }
+  const firstRes = await firstPromise;
 
   if (
     firstRes.source === "api" &&
@@ -782,14 +797,22 @@ export async function analyzeVideoWithAutoSync(
       if (uploadRes.source === "api" && uploadRes.data?.sha256) {
         const syncedHash = uploadRes.data.sha256;
         const syncedUrl = uploadRes.data.cloud_url || serverUrl;
-        const retryRes = await analyzeFn({
+        const retryProgressId = options.createProgressId
+          ? options.createProgressId()
+          : options.progressId;
+        const retryPromise = analyzeFn({
           videoName: options.videoName,
           lesson: options.lesson,
           duration: options.duration,
           hash: syncedHash,
           force: options.force,
           url: syncedUrl,
+          progressId: retryProgressId,
         });
+        if (retryProgressId) {
+          options.onProgressSession?.(retryProgressId);
+        }
+        const retryRes = await retryPromise;
         return {
           response: retryRes,
           syncedHash,
@@ -804,6 +827,205 @@ export async function analyzeVideoWithAutoSync(
     syncedHash: options.hash,
     syncedUrl: options.url,
   };
+}
+
+export interface AnalyzeProgressStreamEvent {
+  status: string;
+  stage: string;
+  percent: number;
+  stageEnd?: number;
+  message?: string;
+  updatedAt?: number;
+}
+
+export interface AnalyzeProgressStreamHandlers {
+  onProgress: (event: AnalyzeProgressStreamEvent) => void;
+  onDone?: (event: AnalyzeProgressStreamEvent) => void;
+  onError?: (event: AnalyzeProgressStreamEvent) => void;
+}
+
+interface EventSourceLike {
+  addEventListener(type: string, listener: (ev: { data?: string }) => void): void;
+  close(): void;
+}
+
+export interface OpenAnalyzeProgressStreamOptions {
+  EventSourceCtor?: new (url: string) => EventSourceLike;
+  requestTicket?: (purpose: "SSE", resourceId: string) => Promise<string | null>;
+  hasAccessToken?: () => boolean;
+  initialDelayMs?: number;
+  reconnectDelaysMs?: number[];
+}
+
+const DEFAULT_SSE_RECONNECT_DELAYS_MS = [250, 750, 1500, 3000, 5000];
+
+/**
+ * Mở kênh SSE tới `GET /api/video/analyze-progress/{progressId}/stream` để nhận
+ * tiến độ thật mà Python ghi ra tệp mỗi 5 giây và đẩy vào bộ làm mượt 60fps.
+ *
+ * - Người dùng đã đăng nhập: xin vé ngắn hạn dùng 1 lần (`purpose="SSE"`, AD-4) trước mỗi lần mở.
+ * - Khi lỗi mạng/404 sớm/proxy ngắt: đóng ngay `EventSource` cũ (tránh lặp vô hạn vé đã dùng)
+ *   và thử nối lại có giới hạn kèm vé mới (F10 FR-7).
+ * - Trả về hàm `close()` idempotent dọn sạch cả `EventSource` lẫn timer chờ reconnect.
+ */
+export function openAnalyzeProgressStream(
+  progressId: string,
+  handlers: AnalyzeProgressStreamHandlers,
+  options?: OpenAnalyzeProgressStreamOptions
+): () => void {
+  const cleanId = (progressId || "").trim();
+  const Ctor =
+    options?.EventSourceCtor ??
+    (typeof EventSource !== "undefined" ? (EventSource as unknown as new (url: string) => EventSourceLike) : undefined);
+
+  if (!cleanId || !Ctor) {
+    return () => {};
+  }
+
+  const reconnectDelays = options?.reconnectDelaysMs ?? DEFAULT_SSE_RECONNECT_DELAYS_MS;
+  const ticketFn = options?.requestTicket ?? requestAuthTicket;
+  const hasAuthFn = options?.hasAccessToken ?? (() => Boolean(getAccessToken()));
+  const guestInitialDelayMs = options?.initialDelayMs ?? 80;
+
+  let closed = false;
+  let currentEs: EventSourceLike | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryIndex = 0;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const closeCurrentEs = () => {
+    const active = currentEs;
+    currentEs = null;
+    if (active) {
+      try {
+        active.close();
+      } catch (err) {
+        console.debug("Bỏ qua lỗi khi đóng EventSource tiến độ:", err);
+      }
+    }
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearRetryTimer();
+    closeCurrentEs();
+  };
+
+  const parsePayload = (raw?: string): AnalyzeProgressStreamEvent | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<AnalyzeProgressStreamEvent>;
+      if (!parsed || typeof parsed !== "object") return null;
+      return {
+        status: typeof parsed.status === "string" ? parsed.status : "running",
+        stage: typeof parsed.stage === "string" ? parsed.stage : "whisper",
+        percent: typeof parsed.percent === "number" && Number.isFinite(parsed.percent) ? parsed.percent : 0,
+        stageEnd:
+          typeof parsed.stageEnd === "number" && Number.isFinite(parsed.stageEnd)
+            ? parsed.stageEnd
+            : undefined,
+        message: typeof parsed.message === "string" ? parsed.message : undefined,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : undefined,
+      };
+    } catch (err) {
+      console.debug("Bỏ qua payload SSE tiến độ không hợp lệ:", err);
+      return null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || retryIndex >= reconnectDelays.length) {
+      return;
+    }
+    const delayMs = reconnectDelays[retryIndex++];
+    clearRetryTimer();
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void connect(false);
+    }, delayMs);
+  };
+
+  const connect = async (isFirstAttempt: boolean) => {
+    if (closed) return;
+    closeCurrentEs();
+
+    const baseUrl = `${API_BASE}/analyze-progress/${encodeURIComponent(cleanId)}/stream`;
+    let streamUrl = baseUrl;
+
+    if (hasAuthFn()) {
+      let ticket: string | null = null;
+      try {
+        ticket = await ticketFn("SSE", cleanId);
+      } catch (err) {
+        console.debug("Không thể xin vé SSE tiến độ:", err);
+      }
+      if (closed) return;
+      if (!ticket) {
+        scheduleReconnect();
+        return;
+      }
+      streamUrl = `${baseUrl}?ticket=${encodeURIComponent(ticket)}`;
+    } else if (isFirstAttempt && guestInitialDelayMs > 0) {
+      clearRetryTimer();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void connect(false);
+      }, guestInitialDelayMs);
+      return;
+    }
+
+    let es: EventSourceLike;
+    try {
+      es = new Ctor(streamUrl);
+    } catch (err) {
+      console.debug("Không thể khởi tạo EventSource tiến độ:", err);
+      scheduleReconnect();
+      return;
+    }
+    currentEs = es;
+
+    es.addEventListener("progress", (ev) => {
+      if (closed || currentEs !== es) return;
+      retryIndex = 0;
+      const payload = parsePayload(ev?.data);
+      if (payload) {
+        handlers.onProgress(payload);
+      }
+    });
+
+    es.addEventListener("done", (ev) => {
+      if (closed || currentEs !== es) return;
+      const payload = parsePayload(ev?.data);
+      close();
+      if (payload) {
+        handlers.onDone?.(payload);
+      }
+    });
+
+    es.addEventListener("error", (ev) => {
+      if (closed || currentEs !== es) return;
+      const payload = parsePayload(ev?.data);
+      if (payload) {
+        close();
+        handlers.onError?.(payload);
+        return;
+      }
+      // Lỗi mạng / 404 sớm trước khi POST /analyze kịp đăng ký phiên / proxy ngắt:
+      // đóng ngay EventSource cũ để trình duyệt KHÔNG tự gọi lại URL chứa vé SSE đã tiêu thụ.
+      closeCurrentEs();
+      scheduleReconnect();
+    });
+  };
+
+  void connect(true);
+  return close;
 }
 
 export interface SaveProjectPayload {

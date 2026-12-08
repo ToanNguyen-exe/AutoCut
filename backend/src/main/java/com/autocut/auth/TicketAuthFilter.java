@@ -22,6 +22,8 @@ import java.util.List;
 public class TicketAuthFilter extends OncePerRequestFilter {
 
     private static final String STREAM_PREFIX = "/api/video/stream/";
+    private static final String ANALYZE_PROGRESS_PREFIX = "/api/video/analyze-progress/";
+    private static final String ANALYZE_PROGRESS_SUFFIX = "/stream";
 
     private final TicketService ticketService;
 
@@ -86,6 +88,17 @@ public class TicketAuthFilter extends OncePerRequestFilter {
             String hash = uri.substring(STREAM_PREFIX.length());
             if (!hash.isBlank() && !hash.contains("/")) {
                 return new TicketTarget("STREAM", hash);
+            }
+            return null;
+        }
+        if (uri.startsWith(ANALYZE_PROGRESS_PREFIX)
+                && uri.endsWith(ANALYZE_PROGRESS_SUFFIX)
+                && uri.length() > ANALYZE_PROGRESS_PREFIX.length() + ANALYZE_PROGRESS_SUFFIX.length()) {
+            String progressId = uri.substring(
+                    ANALYZE_PROGRESS_PREFIX.length(),
+                    uri.length() - ANALYZE_PROGRESS_SUFFIX.length());
+            if (!progressId.isBlank() && !progressId.contains("/")) {
+                return new TicketTarget("SSE", progressId);
             }
             return null;
         }
