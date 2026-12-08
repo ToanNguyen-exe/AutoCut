@@ -67,9 +67,12 @@ import org.springframework.http.HttpHeaders;
 
 import org.springframework.http.HttpStatus;
 
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 import org.springframework.web.multipart.MultipartFile;
 
@@ -119,6 +122,9 @@ public class VideoController {
 
     /** F02 — null trong test cũ, luôn có trong production. Xem {@link #setAccessService}. */
     private com.autocut.auth.AccessService accessService;
+
+    private com.autocut.service.AnalyzeProgressService analyzeProgressService =
+            new com.autocut.service.AnalyzeProgressService();
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ExecutorService exportExecutor = Executors.newFixedThreadPool(4);
@@ -200,6 +206,29 @@ public class VideoController {
     @Autowired
     public void setAccessService(com.autocut.auth.AccessService accessService) {
         this.accessService = accessService;
+    }
+
+    @Autowired(required = false)
+    public void setAnalyzeProgressService(com.autocut.service.AnalyzeProgressService analyzeProgressService) {
+        if (analyzeProgressService != null) {
+            this.analyzeProgressService = analyzeProgressService;
+        }
+    }
+
+    /**
+     * Kênh SSE đẩy tiến độ phân tích AI theo thời gian thực từ tệp JSON mà Python ghi mỗi 5 giây.
+     */
+    @GetMapping(value = "/analyze-progress/{progressId}/stream", produces = MediaType.TEXT_EVENT_STREAM_VALUE)
+    public SseEmitter streamAnalyzeProgress(
+            @PathVariable("progressId") String progressId,
+            jakarta.servlet.http.HttpServletResponse response) {
+        if (!analyzeProgressService.isValidProgressId(progressId)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Mã tiến trình không hợp lệ.");
+        }
+        response.setHeader("Cache-Control", "no-cache, no-transform");
+        response.setHeader("X-Accel-Buffering", "no");
+        Path progressFile = analyzeProgressService.resolveProgressFile(resolveProjectRoot(), progressId);
+        return analyzeProgressService.openStream(progressFile);
     }
 
 
@@ -874,6 +903,8 @@ public class VideoController {
         boolean force = Boolean.TRUE.equals(request.get("force")) ||
                 "true".equalsIgnoreCase(String.valueOf(request.get("force")));
 
+        String progressId = request.get("progressId") instanceof String pid ? pid.trim() : "";
+
         // Nếu chưa truyền hash, thử tra cứu mã băm từ Database theo tên file video hoặc CloudUrl
         if (hash.isBlank() && videoRepository != null) {
             try {
@@ -907,6 +938,14 @@ public class VideoController {
         Path projectRoot = resolveProjectRoot();
 
         Path tempOut = projectRoot.resolve("cache").resolve("ai_analyze_" + UUID.randomUUID() + ".json");
+        Path progressFile = null;
+        if (analyzeProgressService.isValidProgressId(progressId)) {
+            try {
+                progressFile = analyzeProgressService.prepareProgressFile(projectRoot, progressId);
+            } catch (Exception ex) {
+                log.warn("Không thể khởi tạo file tiến độ cho progressId='{}': {}", progressId, ex.getMessage());
+            }
+        }
 
         // Không được lặng lẽ trả SUCCESS khi AI chưa chạy: giao diện sẽ báo
         // "thành công" mà màn hình không đổi gì, người dùng tưởng ứng dụng treo.
@@ -942,6 +981,10 @@ public class VideoController {
             }
             if (force) {
                 command.add("--force");
+            }
+            if (progressFile != null) {
+                command.add("--progress-file");
+                command.add(progressFile.toAbsolutePath().toString());
             }
 
 
@@ -1045,6 +1088,12 @@ public class VideoController {
                 respMap.put("message", "Đã phân tích AI và xuất duy nhất 1 file json segment vào folder segments!");
 
                 saveSegmentsToSegmentsFolder(segmentsDTO, lessonName, videoName);
+                analyzeProgressService.markTerminal(
+                        progressFile,
+                        true,
+                        "Đã hoàn tất phân tích AI!"
+                );
+                analyzeProgressService.scheduleCleanup(progressFile);
                 return ResponseEntity.ok(respMap);
 
             } else {
@@ -1222,6 +1271,12 @@ public class VideoController {
                         saveSegmentsToSegmentsFolder(segsDto, lessonName, videoName);
                         saveTranscriptToTranscripts(normalizedDto, videoName);
 
+                        analyzeProgressService.markTerminal(
+                                progressFile,
+                                true,
+                                "Đã hoàn tất phân tích từ bản ghi có sẵn!"
+                        );
+                        analyzeProgressService.scheduleCleanup(progressFile);
                         return ResponseEntity.ok(Map.of(
                                 "status", "SUCCESS",
                                 "mode", "analyzed",
@@ -1244,6 +1299,12 @@ public class VideoController {
         // SUCCESS — giao diện sẽ hiện "thành công" mà màn hình không đổi gì.
         if (pythonFailure != null) {
             log.error("AI pipeline thất bại và không có transcript dự phòng: {}", pythonFailure);
+            analyzeProgressService.markTerminal(
+                    progressFile,
+                    false,
+                    "Module AI không chạy được cho video này."
+            );
+            analyzeProgressService.scheduleCleanup(progressFile);
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
                     "status", "ERROR",
                     "mode", "analyzed",
@@ -1293,6 +1354,12 @@ public class VideoController {
         saveSegmentsToSegmentsFolder(segmentsDTO, lessonName, videoName);
         saveTranscriptToTranscripts(transcriptDTO, videoName);
 
+        analyzeProgressService.markTerminal(
+                progressFile,
+                true,
+                "Hoàn tất tạo phân đoạn dự phòng!"
+        );
+        analyzeProgressService.scheduleCleanup(progressFile);
         return ResponseEntity.ok(Map.of(
                 "status", "FALLBACK",
                 "mode", "fallback",

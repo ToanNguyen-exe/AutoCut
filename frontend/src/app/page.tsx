@@ -12,6 +12,7 @@ import {
   checkCache,
   fetchBackendVideos,
   analyzeVideoWithAutoSync,
+  openAnalyzeProgressStream,
   saveProjectToBackend,
   resolveProtectedStreamUrl,
   mergeSelectedClipsBackend,
@@ -29,7 +30,13 @@ import {
   reconcileSelectedSegmentIds,
 } from "@/lib/mergeSelection";
 import { clearAllTimerRefs } from "@/lib/timerManager";
-import { recordAnalysisSpeedSample } from "@/lib/analysisProgress";
+import {
+  computeClipProgressRanges,
+  createAnalyzeProgressId,
+  loadAnalysisSpeedRate,
+  mapClipServerProgressToOverall,
+  recordAnalysisSpeedSample,
+} from "@/lib/analysisProgress";
 import { useSmoothAnalysisProgress } from "@/lib/useSmoothAnalysisProgress";
 import { RATE_LIMITED_EVENT, type RateLimitError } from "@/lib/rateLimitFeedback";
 import { syncSingleClipDuration } from "@/lib/playbackSync";
@@ -300,9 +307,11 @@ export default function Home() {
   const {
     start: startAnalysisProgress,
     advanceClip: advanceAnalysisClip,
+    reportServerProgress,
     finish: finishAnalysisProgress,
     fail: failAnalysisProgress,
   } = analysisProgressCtrl;
+  const activeProgressStreamCloseRef = useRef<(() => void) | null>(null);
   const isAnalyzing = analysisProgressCtrl.isRunning;
   const analysisProgress = analysisProgressCtrl.displayPercent;
   const analysisStep = analysisProgressCtrl.actionText;
@@ -399,6 +408,8 @@ export default function Home() {
     });
     return () => {
       active = false;
+      activeProgressStreamCloseRef.current?.();
+      activeProgressStreamCloseRef.current = null;
       clearAllTimerRefs([renderTimerRef]);
     };
   }, [router]);
@@ -1386,6 +1397,7 @@ export default function Home() {
         ];
 
     const clipDurationsSec = clipsToAnalyze.map((c) => Math.max(1, c.duration || 0));
+    const clipRanges = computeClipProgressRanges(clipDurationsSec, loadAnalysisSpeedRate());
 
     setIsProgressModalOpen(true);
     setProgressModalMode("analyze");
@@ -1414,9 +1426,30 @@ export default function Home() {
         let clipSegments: Segment[] = [];
 
         // 1. ƯU TIÊN SỐ 1: Gọi trực tiếp Backend AI Spring Boot (/api/video/analyze) để chạy Gemini Segmenter
-        // Nếu uploads/ thiếu tệp nhưng trình duyệt còn giữ video trong IndexedDB, tự động đồng bộ lên Backend rồi thử lại.
+        // Kèm kênh SSE đọc file tiến độ mỗi 5 giây do Python ghi và bơm thẳng vào bộ làm mượt 60fps.
         const videoUrlToSend = clip.url || externalVideoUrl || undefined;
         let backendHttpError: string | null = null;
+        const clipProgressId = createAnalyzeProgressId();
+        const clipRange = clipRanges[i] ?? { start: 0, end: 96, estimatedSec: 30 };
+        const clipPrefix = clipsToAnalyze.length > 1 ? `[Video ${i + 1}/${clipsToAnalyze.length}] ` : "";
+        activeProgressStreamCloseRef.current?.();
+        const closeProgressStream = openAnalyzeProgressStream(clipProgressId, {
+          onProgress: (ev) => {
+            const mapped = mapClipServerProgressToOverall(
+              ev.percent,
+              clipRange,
+              ev.stageEnd,
+              ev.stage
+            );
+            reportServerProgress({
+              stage: ev.stage,
+              percent: mapped.percent,
+              stageEnd: mapped.stageEnd,
+              message: ev.message ? `${clipPrefix}${ev.message}` : undefined,
+            });
+          },
+        });
+        activeProgressStreamCloseRef.current = closeProgressStream;
 
         try {
           const clipHash =
@@ -1429,6 +1462,7 @@ export default function Home() {
             hash: clipHash || undefined,
             force: shouldForce,
             url: videoUrlToSend,
+            progressId: clipProgressId,
             getLocalBlob: () => getVideoBlob(clip.fileName),
           });
           if (syncResult.syncedHash && syncResult.syncedHash !== currentVideoHash) {
@@ -1457,6 +1491,11 @@ export default function Home() {
           }
         } catch (backendErr) {
           console.warn(`Backend AI warning cho video "${clip.fileName}":`, backendErr);
+        } finally {
+          closeProgressStream();
+          if (activeProgressStreamCloseRef.current === closeProgressStream) {
+            activeProgressStreamCloseRef.current = null;
+          }
         }
 
         if (clipSegments.length === 0 && backendHttpError) {
@@ -1664,6 +1703,8 @@ export default function Home() {
       failAnalysisProgress(errMsg, "Phân tích AI gặp lỗi.");
       showToast("error", `Lỗi phân tích AI: ${err instanceof Error ? err.message : "Thất bại"}`);
     } finally {
+      activeProgressStreamCloseRef.current?.();
+      activeProgressStreamCloseRef.current = null;
       if (!analysisSettled) {
         failAnalysisProgress("Tiến trình phân tích AI đã bị ngắt giữa chừng.");
       }
@@ -1676,6 +1717,7 @@ export default function Home() {
     showToast,
     startAnalysisProgress,
     advanceAnalysisClip,
+    reportServerProgress,
     finishAnalysisProgress,
     failAnalysisProgress,
   ]);

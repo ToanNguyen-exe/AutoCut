@@ -205,7 +205,17 @@ class WhisperTranscriber:
             elapsed = max(0.001, time.perf_counter() - start_wall)
 
             if total_duration and total_duration > 0:
-                percent = min(100.0, (processed_audio_sec / total_duration) * 100.0)
+                ratio = min(1.0, max(0.0, processed_audio_sec / total_duration))
+                percent = ratio * 100.0
+                try:
+                    from .progress_reporter import report_progress
+                except (ImportError, ValueError):
+                    from progress_reporter import report_progress
+                report_progress(
+                    "whisper",
+                    ratio,
+                    f"Đang bóc băng {format_duration(processed_audio_sec)} / {format_duration(total_duration)}",
+                )
                 speed_x = processed_audio_sec / elapsed
                 remaining_audio = max(0.0, total_duration - processed_audio_sec)
                 eta_sec = (remaining_audio / speed_x) if speed_x > 0.01 else 0.0

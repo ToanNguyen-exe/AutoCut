@@ -1118,7 +1118,19 @@ class TranscriptRefiner:
 
         def write_progress(completed: int, label_batch: List[Sentence], b_num: int):
             elapsed_ref = time.perf_counter() - refine_start_wall
-            percent_ref = (completed / total_batches) * 100.0 if total_batches > 0 else 100.0
+            ratio_ref = (completed / total_batches) if total_batches > 0 else 1.0
+            percent_ref = ratio_ref * 100.0
+            try:
+                from .progress_reporter import report_progress
+            except (ImportError, ValueError):
+                from progress_reporter import report_progress
+            next_end_pct = 70.0 + 15.0 * min(1.0, (completed + 1) / max(1, total_batches))
+            report_progress(
+                "refine",
+                ratio_ref,
+                f"Đang tinh chỉnh câu thoại lô {b_num}/{total_batches}...",
+                stage_end=next_end_pct,
+            )
             if completed > 0:
                 avg_per_batch = elapsed_ref / completed
                 eta_ref = avg_per_batch * (total_batches - completed)

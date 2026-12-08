@@ -652,6 +652,7 @@ export async function analyzeVideoBackend(payload: {
   duration: number;
   force?: boolean;
   url?: string;
+  progressId?: string;
 }): Promise<ApiResponse<AnalyzeResponse>> {
   try {
     const requestBody: {
@@ -661,6 +662,7 @@ export async function analyzeVideoBackend(payload: {
       force: boolean;
       hash?: string;
       url?: string;
+      progressId?: string;
     } = {
       videoName: payload.videoName,
       lesson: payload.lesson,
@@ -672,6 +674,9 @@ export async function analyzeVideoBackend(payload: {
     }
     if (payload.url) {
       requestBody.url = payload.url;
+    }
+    if (payload.progressId) {
+      requestBody.progressId = payload.progressId;
     }
 
     const res = await apiFetch(`${API_BASE}/analyze`, {
@@ -715,6 +720,7 @@ export interface AnalyzeWithAutoSyncOptions {
   hash?: string;
   force?: boolean;
   url?: string;
+  progressId?: string;
   getLocalBlob?: () => Promise<Blob | null>;
   analyzeFn?: typeof analyzeVideoBackend;
   uploadFn?: typeof uploadVideoFile;
@@ -755,6 +761,7 @@ export async function analyzeVideoWithAutoSync(
     hash: options.hash,
     force: options.force,
     url: serverUrl,
+    progressId: options.progressId,
   });
 
   if (
@@ -789,6 +796,7 @@ export async function analyzeVideoWithAutoSync(
           hash: syncedHash,
           force: options.force,
           url: syncedUrl,
+          progressId: options.progressId,
         });
         return {
           response: retryRes,
@@ -804,6 +812,116 @@ export async function analyzeVideoWithAutoSync(
     syncedHash: options.hash,
     syncedUrl: options.url,
   };
+}
+
+export interface AnalyzeProgressStreamEvent {
+  status: string;
+  stage: string;
+  percent: number;
+  stageEnd?: number;
+  message?: string;
+  updatedAt?: number;
+}
+
+export interface AnalyzeProgressStreamHandlers {
+  onProgress: (event: AnalyzeProgressStreamEvent) => void;
+  onDone?: (event: AnalyzeProgressStreamEvent) => void;
+  onError?: (event: AnalyzeProgressStreamEvent) => void;
+}
+
+interface EventSourceLike {
+  addEventListener(type: string, listener: (ev: { data?: string }) => void): void;
+  close(): void;
+}
+
+/**
+ * Mở kênh SSE tới `GET /api/video/analyze-progress/{progressId}/stream` để nhận
+ * tiến độ thật mà Python ghi ra tệp mỗi 5 giây và đẩy vào bộ làm mượt 60fps.
+ * Trả về hàm `close()` idempotent để dọn sạch kết nối trong `finally` / unmount.
+ */
+export function openAnalyzeProgressStream(
+  progressId: string,
+  handlers: AnalyzeProgressStreamHandlers,
+  options?: { EventSourceCtor?: new (url: string) => EventSourceLike }
+): () => void {
+  const cleanId = (progressId || "").trim();
+  const Ctor =
+    options?.EventSourceCtor ??
+    (typeof EventSource !== "undefined" ? (EventSource as unknown as new (url: string) => EventSourceLike) : undefined);
+
+  if (!cleanId || !Ctor) {
+    return () => {};
+  }
+
+  let closed = false;
+  let es: EventSourceLike;
+  try {
+    const url = `${API_BASE}/analyze-progress/${encodeURIComponent(cleanId)}/stream`;
+    es = new Ctor(url);
+  } catch {
+    return () => {};
+  }
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      es.close();
+    } catch {
+      // ignore close errors
+    }
+  };
+
+  const parsePayload = (raw?: string): AnalyzeProgressStreamEvent | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<AnalyzeProgressStreamEvent>;
+      if (!parsed || typeof parsed !== "object") return null;
+      return {
+        status: typeof parsed.status === "string" ? parsed.status : "running",
+        stage: typeof parsed.stage === "string" ? parsed.stage : "whisper",
+        percent: typeof parsed.percent === "number" && Number.isFinite(parsed.percent) ? parsed.percent : 0,
+        stageEnd:
+          typeof parsed.stageEnd === "number" && Number.isFinite(parsed.stageEnd)
+            ? parsed.stageEnd
+            : undefined,
+        message: typeof parsed.message === "string" ? parsed.message : undefined,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : undefined,
+      };
+    } catch {
+      return null;
+    }
+  };
+
+  es.addEventListener("progress", (ev) => {
+    if (closed) return;
+    const payload = parsePayload(ev?.data);
+    if (payload) {
+      handlers.onProgress(payload);
+    }
+  });
+
+  es.addEventListener("done", (ev) => {
+    if (closed) return;
+    const payload = parsePayload(ev?.data);
+    close();
+    if (payload) {
+      handlers.onDone?.(payload);
+    }
+  });
+
+  es.addEventListener("error", (ev) => {
+    if (closed) return;
+    // Chỉ đóng hẳn khi nhận payload lỗi nghiệp vụ có `.data` từ server; lỗi mạng thoáng qua
+    // để EventSource tự khôi phục hoặc chờ POST /analyze hoàn tất rồi đóng trong finally.
+    const payload = parsePayload(ev?.data);
+    if (payload) {
+      close();
+      handlers.onError?.(payload);
+    }
+  });
+
+  return close;
 }
 
 export interface SaveProjectPayload {

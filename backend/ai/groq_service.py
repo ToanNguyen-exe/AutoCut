@@ -266,11 +266,27 @@ def transcribe_audio_in_chunks(
     start_sec = 0.0
     eff_overlap = max(0.0, min(overlap_sec, chunk_len_sec * 0.25))
 
+    total_chunks = max(1, int((total_duration + chunk_len_sec - 0.001) // chunk_len_sec))
+    try:
+        from .progress_reporter import report_progress
+    except (ImportError, ValueError):
+        from progress_reporter import report_progress
+
     while start_sec < total_duration:
         chunk_start = max(0.0, start_sec - (eff_overlap if chunk_idx > 0 else 0.0))
         nominal_end = min(total_duration, start_sec + chunk_len_sec)
         curr_len = max(0.1, nominal_end - chunk_start)
         chunk_file = CACHE_DIR / f"chunk_{os.getpid()}_{chunk_idx}.mp3"
+
+        chunk_start_ratio = chunk_idx / total_chunks
+        chunk_end_percent = 10.0 + 60.0 * ((chunk_idx + 1) / total_chunks)
+        report_progress(
+            "whisper",
+            chunk_start_ratio,
+            f"Đang bóc băng phần {chunk_idx + 1}/{total_chunks}...",
+            stage_end=chunk_end_percent,
+            force_flush=(chunk_idx == 0),
+        )
 
         cmd = [
             _resolve_ffmpeg_exe(), "-y",
@@ -334,6 +350,12 @@ def transcribe_audio_in_chunks(
 
         start_sec += chunk_len_sec
         chunk_idx += 1
+        report_progress(
+            "whisper",
+            min(1.0, chunk_idx / total_chunks),
+            f"Đã bóc băng xong phần {min(chunk_idx, total_chunks)}/{total_chunks}",
+            force_flush=True,
+        )
 
     return {
         "segments": all_segments,

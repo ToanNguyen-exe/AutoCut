@@ -443,3 +443,46 @@ export function markActiveStepError(steps: AnalysisProgressStep[]): AnalysisProg
     return step;
   });
 }
+
+/**
+ * Tạo mã phiên theo dõi tiến độ an toàn khớp quy ước backend (`^[a-zA-Z0-9-]{8,64}$`).
+ */
+export function createAnalyzeProgressId(): string {
+  const cryptoObj = typeof globalThis !== "undefined" ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.randomUUID === "function") {
+    return cryptoObj.randomUUID();
+  }
+  const timePart = Date.now().toString(36);
+  const randPart = Math.random().toString(36).slice(2, 12);
+  return `prog-${timePart}-${randPart}`;
+}
+
+/**
+ * Quy đổi phần trăm cục bộ (0..100%) mà Python/Backend báo cho 1 clip vào đúng
+ * dải `[range.start, range.end]` trên tổng thanh tiến độ (hỗ trợ cả 1 video lẫn nhiều video nối tiếp).
+ */
+export function mapClipServerProgressToOverall(
+  clipPercent: number,
+  clipRange: ClipProgressRange,
+  clipStageEnd?: number,
+  serverStage?: string | null
+): { percent: number; stageEnd: number } {
+  const span = Math.max(0, clipRange.end - clipRange.start);
+  const safeClipPct = clamp(Number.isFinite(clipPercent) ? clipPercent : 0, 0, 100);
+
+  const stageKey = (serverStage || "").trim().toLowerCase() as ServerStageId;
+  const fallbackEnd =
+    stageKey in F10_STAGE_RANGES ? F10_STAGE_RANGES[stageKey][1] : 100;
+  const rawClipEnd =
+    typeof clipStageEnd === "number" && Number.isFinite(clipStageEnd)
+      ? clamp(clipStageEnd, safeClipPct, 100)
+      : Math.max(safeClipPct, fallbackEnd);
+
+  const mappedPercent = Number(
+    clamp(clipRange.start + (span * safeClipPct) / 100, 0, MAX_RUNNING_PERCENT).toFixed(2)
+  );
+  const mappedStageEnd = Number(
+    clamp(clipRange.start + (span * rawClipEnd) / 100, mappedPercent, MAX_RUNNING_PERCENT).toFixed(2)
+  );
+  return { percent: mappedPercent, stageEnd: mappedStageEnd };
+}

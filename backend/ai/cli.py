@@ -30,12 +30,14 @@ try:
     from .gemini_transcriber import GeminiTranscriber
     from .post_processor import post_process_transcript, sanitize_transcript_stem
     from .models import Sentence, TranscriptOutput
+    from .progress_reporter import FileProgressReporter, report_progress
     from .whisper_service import format_duration
 except (ImportError, ValueError):
     from config_loader import atomic_write_text, resolve_work_dir, summarize_error
     from gemini_transcriber import GeminiTranscriber
     from post_processor import post_process_transcript, sanitize_transcript_stem
     from models import Sentence, TranscriptOutput
+    from progress_reporter import FileProgressReporter, report_progress
     from whisper_service import format_duration
 
 
@@ -495,6 +497,7 @@ def _find_matching_transcript_or_video(
             try:
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 logger.info(f"[CLI] Dang stream audio truc tiep tu URL bang ffmpeg: {url}")
+                report_progress("extract", 0.2, "Đang tách âm thanh từ nguồn media...")
                 calc_bitrate = "48k" if duration > 1200 else "32k"
                 if 0 < duration <= 1200:
                     calc_bitrate = f"{max(24, min(64, int((20 * 1024 * 8) / duration)))}k"
@@ -537,15 +540,18 @@ def _find_matching_transcript_or_video(
             from .whisper_service import compute_file_sha256
             # Bước 1 & 2: Tách âm thanh & dùng Groq để lấy văn bản từ âm thanh (whisper-large-v3)
             print(f"[1/4] Đang tách âm thanh & gọi Groq Whisper Cloud bóc băng từ: {vid_path.name}...")
+            report_progress("extract", 0.8, "Đang chuẩn bị âm thanh gửi Whisper STT...")
             res = None
             try:
                 from .groq_service import transcribe_with_groq
+                report_progress("whisper", 0.05, "Đang bóc băng lời thoại bằng Whisper STT...")
                 try:
                     res = transcribe_with_groq(str(vid_path), save_to_transcripts=False)
                 except TypeError:
                     res = transcribe_with_groq(str(vid_path))
             except Exception as groq_err:
                 logger.warning(f"[CLI] Groq fallback -> Whisper cuc bo ({summarize_error(groq_err)})")
+                report_progress("whisper", 0.08, "Đang bóc băng lời thoại bằng Whisper cục bộ...")
                 from .whisper_service import WhisperTranscriber, available_ram_mb
                 if transcriber is None:
                     transcriber = WhisperTranscriber(cache_dir=str(cache_dir))
@@ -563,6 +569,7 @@ def _find_matching_transcript_or_video(
 
             # Bước 3: Dùng Google Gemini LLM (dự phòng cuối Groq Qwen) sửa lại câu từ và xuất file transcript
             print("[2/4] Đang dùng AI LLM (Google Gemini chính, Groq Qwen dự phòng) sửa chính tả, chuẩn hóa thuật ngữ & tách câu đơn...")
+            report_progress("refine", 0.0, "Đang sửa chính tả & tách câu đơn bằng AI LLM...")
             try:
                 from .transcript_refiner import TranscriptRefiner
                 try:
@@ -742,12 +749,37 @@ def run_backend_analysis(
     duration: float,
     output_path: str,
     force: bool = False,
-    url: Optional[str] = None
+    url: Optional[str] = None,
+    progress_file: Optional[str] = None,
 ):
     """Thực thi trọn vẹn pipeline AI cho API /api/video/analyze của Spring Boot."""
+    with FileProgressReporter(progress_file) as progress:
+        _run_backend_analysis_body(
+            video_name=video_name,
+            lesson=lesson,
+            file_hash=file_hash,
+            duration=duration,
+            output_path=output_path,
+            force=force,
+            url=url,
+            progress=progress,
+        )
+
+
+def _run_backend_analysis_body(
+    video_name: str,
+    lesson: str,
+    file_hash: Optional[str],
+    duration: float,
+    output_path: str,
+    force: bool,
+    url: Optional[str],
+    progress: FileProgressReporter,
+):
     pipeline_t0 = time.perf_counter()
     session_exhausted_models: Set[str] = set()
     session_unavailable_models: Set[str] = set()
+    progress.update("probe", 0.5, "Đang kiểm tra nguồn video & bộ nhớ đệm...")
     try:
         transcript = _find_matching_transcript_or_video(
             video_name=video_name,
@@ -802,8 +834,15 @@ def run_backend_analysis(
             "Kiểm tra: tệp có tiếng hay không, tên tệp có trùng tên video không, "
             "và tệp có nằm trong một trong các thư mục trên không."
         )
+        progress.mark_error(message)
         print(f"[AI] ERROR EMPTY_TRANSCRIPT: {message}", file=sys.stderr, flush=True)
         sys.exit(2)
+
+    progress.update(
+        "segment",
+        0.05,
+        f"Đã có {len(transcript.sentences)} câu thoại, đang phân đoạn chủ đề AI...",
+    )
 
     from .transcript_refiner import TranscriptRefiner
     is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
@@ -843,9 +882,12 @@ def run_backend_analysis(
             segments_data = TranscriptRefiner.segment_transcript(dummy_refiner, transcript, lesson_name=lesson or video_name, force_ai=False)
         else:
             logger.error(f"[CLI] Loi phan doan: {summarize_error(e)}")
+            progress.mark_error(f"Lỗi phân đoạn AI: {summarize_error(e)}")
             raise e
     seg_elapsed = time.perf_counter() - seg_t0
     total_elapsed = time.perf_counter() - pipeline_t0
+
+    progress.update("segment", 0.85, "Đang lưu kết quả phân đoạn & đồng bộ dữ liệu...", force_flush=True)
 
     metrics = refiner.get_metrics_summary() if refiner is not None and hasattr(refiner, "get_metrics_summary") else {}
     models_label = ",".join(metrics.get("models_used") or []) or getattr(refiner, "model_name", "none")
@@ -864,6 +906,9 @@ def run_backend_analysis(
     # Tự động xuất file json phân đoạn vào thư mục segments/ ngay khi phân tích AI
     save_segments_to_segments_folder(segments_data, lesson or video_name)
 
+    seg_count = len((segments_data or {}).get("segments") or []) if isinstance(segments_data, dict) else 0
+    sent_count = len(transcript.sentences)
+
     result_payload = {
         "status": "SUCCESS",
         "mode": "analyzed",
@@ -873,6 +918,7 @@ def run_backend_analysis(
 
     out_p = Path(output_path)
     atomic_write_text(out_p, json.dumps(result_payload, ensure_ascii=False, separators=(",", ":")))
+    progress.mark_done(f"Hoàn tất phân tích {seg_count} phân đoạn và {sent_count} câu thoại!")
     del result_payload
 
 
@@ -898,6 +944,7 @@ def main():
     parser.add_argument("--hash", default="", help="Mã băm SHA-256 của video (nếu có)")
     parser.add_argument("--duration", type=float, default=180.0, help="Thời lượng video (giây)")
     parser.add_argument("--url", default="", help="Đường dẫn URL video/audio trực tiếp (nếu có)")
+    parser.add_argument("--progress-file", default="", help="Đường dẫn tệp JSON ghi tiến độ định kỳ mỗi 5 giây")
 
     args = parser.parse_args()
 
@@ -909,7 +956,8 @@ def main():
             duration=args.duration,
             output_path=args.output or str(PROJECT_ROOT / "cache" / "analyze_result.json"),
             force=args.force,
-            url=args.url if args.url else None
+            url=args.url if args.url else None,
+            progress_file=args.progress_file if args.progress_file else None,
         )
         return
 

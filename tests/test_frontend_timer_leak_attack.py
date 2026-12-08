@@ -20,23 +20,9 @@ def read_smooth_progress_hook_content() -> str:
     return FRONTEND_SMOOTH_PROGRESS_HOOK_PATH.read_text(encoding="utf-8")
 
 
-def extract_body(content: str, header_pattern: str) -> str | None:
-    """Lấy thân một hàm bằng cách ĐẾM NGOẶC, không dùng regex non-greedy.
-
-    Vì sao: `re.search(r"...\\{(.*?)\\n\\s*\\}\\s*;")` dừng ở dấu `};` ĐẦU TIÊN, nên
-    khi thân hàm có arrow function lồng bên trong (ví dụ `const runRenderWorker =
-    async () => {...};` trong handleRender) thì nó cắt cụt ngay tại đó và không bao
-    giờ nhìn thấy `finally` nằm sau. Test báo "thiếu finally" trong khi code có đủ —
-    đỏ giả, và người sửa sẽ đi tìm lỗi ở nơi không có lỗi.
-
-    Cách làm: tìm vị trí mở ngoặc của thân hàm, rồi đi tiếp cho tới khi số `{` và `}`
-    cân bằng. Bỏ qua ngoặc nằm trong chuỗi và template literal để không đếm nhầm.
-    """
-    match = re.search(header_pattern, content, re.DOTALL)
-    if not match:
-        return None
-
-    # Vị trí `{` mở đầu thân hàm: ngoặc cuối cùng trong phần header khớp được.
+def _extract_brace_body_from_match(content: str, match: re.Match[str]) -> str | None:
+    """Trích xuất nội dung trong cặp `{ ... }` ứng với một match bằng cách đếm ngoặc cân bằng."""
+    # Vị trí `{` mở đầu thân khối: ngoặc cuối cùng trong phần header khớp được.
     start = content.rfind("{", match.start(), match.end())
     if start == -1:
         return None
@@ -73,6 +59,34 @@ def extract_body(content: str, header_pattern: str) -> str | None:
     return None
 
 
+def extract_body(content: str, header_pattern: str) -> str | None:
+    """Lấy thân một hàm bằng cách ĐẾM NGOẶC, không dùng regex non-greedy.
+
+    Vì sao: `re.search(r"...\\{(.*?)\\n\\s*\\}\\s*;")` dừng ở dấu `};` ĐẦU TIÊN, nên
+    khi thân hàm có arrow function lồng bên trong (ví dụ `const runRenderWorker =
+    async () => {...};` trong handleRender) thì nó cắt cụt ngay tại đó và không bao
+    giờ nhìn thấy `finally` nằm sau. Test báo "thiếu finally" trong khi code có đủ —
+    đỏ giả, và người sửa sẽ đi tìm lỗi ở nơi không có lỗi.
+
+    Cách làm: tìm vị trí mở ngoặc của thân hàm, rồi đi tiếp cho tới khi số `{` và `}`
+    cân bằng. Bỏ qua ngoặc nằm trong chuỗi và template literal để không đếm nhầm.
+    """
+    match = re.search(header_pattern, content, re.DOTALL)
+    if not match:
+        return None
+    return _extract_brace_body_from_match(content, match)
+
+
+def extract_all_bodies(content: str, header_pattern: str) -> list[str]:
+    """Lấy toàn bộ các thân khối khớp `header_pattern` (ví dụ khi có try...finally lồng nhau)."""
+    bodies: list[str] = []
+    for match in re.finditer(header_pattern, content, re.DOTALL):
+        body = _extract_brace_body_from_match(content, match)
+        if body is not None:
+            bodies.append(body)
+    return bodies
+
+
 class TestFrontendTimerLeakAttack:
     """Bộ test tấn công (Attack / Stress Tests) phát hiện lỗ hổng rò rỉ bộ nhớ (Memory Leak)
 
@@ -104,10 +118,12 @@ class TestFrontendTimerLeakAttack:
         assert func_body is not None, "Không tìm thấy hàm handleAnalyzeAI trong page.tsx!"
 
         has_try = "try {" in func_body or "try{" in func_body
-        finally_body = extract_body(func_body, r"finally\s*\{")
+        # Quét toàn bộ các khối `finally` trong handleAnalyzeAI (tránh cắt cụt ở `finally` nội bộ
+        # đóng kênh SSE theo từng clip mà bỏ sót `finally` ngoài cùng dọn vòng tiến độ AI).
+        finally_bodies = extract_all_bodies(func_body, r"finally\s*\{")
 
         if "setInterval" in func_body:
-            has_clear_in_finally = finally_body is not None and "clearInterval" in finally_body
+            has_clear_in_finally = any("clearInterval" in body for body in finally_bodies)
             assert has_try and has_clear_in_finally, (
                 "LỖ HỔNG RÒ RỈ BỘ NHỚ: handleAnalyzeAI khởi tạo setInterval nhưng KHÔNG có khối "
                 "`try ... finally` đảm bảo clearInterval! Khi API gặp lỗi ngoại lệ, timer sẽ bị bỏ rơi "
@@ -119,12 +135,23 @@ class TestFrontendTimerLeakAttack:
         assert "useSmoothAnalysisProgress" in content, (
             "handleAnalyzeAI không dùng setInterval nhưng cũng không dùng useSmoothAnalysisProgress!"
         )
-        assert has_try and finally_body is not None and (
-            "failAnalysisProgress" in finally_body or "resetAnalysisProgress" in finally_body
-        ), (
+        has_progress_cleanup_in_finally = any(
+            "failAnalysisProgress" in body or "resetAnalysisProgress" in body
+            for body in finally_bodies
+        )
+        assert has_try and has_progress_cleanup_in_finally, (
             "LỖ HỔNG RÒ RỈ BỘ NHỚ: handleAnalyzeAI phải có khối `try ... finally` đảm bảo dừng "
             "vòng lặp tiến độ AI kể cả khi thoát sớm hoặc ném lỗi bất ngờ!"
         )
+        if "openAnalyzeProgressStream" in func_body:
+            has_sse_cleanup_in_finally = any(
+                "closeProgressStream" in body or "activeProgressStreamCloseRef" in body
+                for body in finally_bodies
+            )
+            assert has_sse_cleanup_in_finally, (
+                "LỖ HỔNG RÒ RỈ KẾT NỐI SSE: handleAnalyzeAI mở kênh tiến độ SSE nhưng thiếu bước "
+                "đóng kết nối trong khối `finally`!"
+            )
 
         hook_src = read_smooth_progress_hook_content()
         stop_body = extract_body(hook_src, r"const\s+stopScheduledWork\s*=\s*useCallback\(\s*\(\)\s*=>\s*\{")
