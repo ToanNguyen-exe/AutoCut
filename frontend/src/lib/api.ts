@@ -1029,6 +1029,8 @@ export function openAnalyzeProgressStream(
 }
 
 export interface SaveProjectPayload {
+  videoId?: number;
+  version?: number;
   user?: string;
   lesson: string;
   video: string;
@@ -1041,6 +1043,8 @@ export interface SaveProjectPayload {
 export interface SaveProjectResponse {
   status: string;
   message: string;
+  videoId?: number;
+  version?: number;
   user?: string;
   lesson?: string;
   localDirectory?: string;
@@ -1048,6 +1052,10 @@ export interface SaveProjectResponse {
   r2Url?: string;
   files?: string[];
   savedAt?: number;
+  error?: string;
+  latestVersion?: number;
+  latestSegments?: unknown[];
+  latestProject?: Record<string, unknown>;
 }
 
 export async function saveProjectToBackend(
@@ -1060,12 +1068,22 @@ export async function saveProjectToBackend(
       body: JSON.stringify(payload),
     });
 
+    if (res.status === 409) {
+      const conflictData = (await res.json().catch(() => ({}))) as SaveProjectResponse;
+      return {
+        data: conflictData,
+        error: conflictData.message || "Phiên bản dự án đã cũ, có bản mới hơn trên máy chủ.",
+        source: "api",
+        status: 409,
+      };
+    }
+
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     }
 
     const data: SaveProjectResponse = await res.json();
-    return { data, source: "api" };
+    return { data, source: "api", status: res.status };
   } catch (err) {
     return {
       error: err instanceof Error ? err.message : "Không thể kết nối API lưu dự án",
