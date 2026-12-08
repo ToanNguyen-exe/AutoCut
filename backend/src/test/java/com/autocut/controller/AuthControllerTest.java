@@ -31,13 +31,15 @@ class AuthControllerTest {
 
     private AuthService authService;
     private TicketService ticketService;
+    private com.autocut.audit.AuditService auditService;
     private AuthController authController;
 
     @BeforeEach
     void setUp() {
         authService = Mockito.mock(AuthService.class);
         ticketService = Mockito.mock(TicketService.class);
-        authController = new AuthController(authService, ticketService);
+        auditService = Mockito.mock(com.autocut.audit.AuditService.class);
+        authController = new AuthController(authService, ticketService, auditService);
     }
 
     @Test

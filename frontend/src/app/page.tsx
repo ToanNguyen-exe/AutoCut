@@ -259,6 +259,7 @@ export default function Home() {
   const [externalVideoUrl, setExternalVideoUrl] = useState<string | null>("/videos/Bai08_Ep_kieu_du_lieu.mp4");
   const [currentVideoHash, setCurrentVideoHash] = useState<string>("");
   const [currentVideoId, setCurrentVideoId] = useState<number | undefined>(undefined);
+  const [currentVideoVersion, setCurrentVideoVersion] = useState<number | undefined>(undefined);
   const [isLibraryOpen, setIsLibraryOpen] = useState<boolean>(false);
   const [videoLibrary, setVideoLibrary] = useState<VideoLibraryItem[]>([]);
   const [undoStack, setUndoStack] = useState<Segment[][]>([]);
@@ -436,10 +437,20 @@ export default function Home() {
               if (restoredVidId !== undefined) {
                 setCurrentVideoId(restoredVidId);
               }
+              let restoredVidVersion: number | undefined = undefined;
+              if (typeof saved.version === "number") {
+                restoredVidVersion = saved.version;
+              } else if (typeof saved.data?.version === "number") {
+                restoredVidVersion = saved.data.version;
+              }
+              if (restoredVidVersion !== undefined) {
+                setCurrentVideoVersion(restoredVidVersion);
+              }
 
               setData({
                 ...saved.data,
                 videoId: restoredVidId ?? saved.data?.videoId,
+                version: restoredVidVersion ?? saved.data?.version,
                 segments: validSegments.length > 0 ? validSegments : saved.data.segments
               });
               restoredVideoName = saved.data.video;
@@ -640,11 +651,14 @@ export default function Home() {
 
     try {
       const activeVidId = data.videoId ?? currentVideoId;
+      const activeVidVersion = data.version ?? currentVideoVersion;
       const sessionData = {
         videoId: activeVidId,
+        version: activeVidVersion,
         data: {
           ...data,
           videoId: activeVidId,
+          version: activeVidVersion,
         },
         transcript,
         externalVideoUrl,
@@ -661,6 +675,7 @@ export default function Home() {
     isSessionLoaded,
     data,
     currentVideoId,
+    currentVideoVersion,
     transcript,
     externalVideoUrl,
     currentVideoHash,
@@ -777,6 +792,8 @@ export default function Home() {
     try {
       const totalDur = data.segments.reduce((max, s) => Math.max(max, s.end), 0) || 120;
       const payload = {
+        videoId: data.videoId ?? currentVideoId,
+        version: data.version ?? currentVideoVersion,
         user: currentUser?.id || currentUser?.username || "admin",
         lesson: data.lesson || data.video.replace(/\.[^/.]+$/, ""),
         video: data.video,
@@ -788,7 +805,41 @@ export default function Home() {
       };
 
       const res = await saveProjectToBackend(payload);
-      if (res.source === "api" && res.data) {
+      if (res.status === 409 && res.data) {
+        const latestVer = typeof res.data.latestVersion === "number" ? res.data.latestVersion : undefined;
+        if (latestVer !== undefined) {
+          setCurrentVideoVersion(latestVer);
+        }
+        const latestSegs = Array.isArray(res.data.latestSegments)
+          ? (res.data.latestSegments as Segment[])
+          : null;
+        const latestProj = res.data.latestProject;
+        setData((prev) => ({
+          ...prev,
+          videoId: res.data?.videoId ?? prev.videoId,
+          version: latestVer ?? prev.version,
+          lesson: typeof latestProj?.lesson === "string" ? latestProj.lesson : prev.lesson,
+          mode: typeof latestProj?.mode === "string" ? latestProj.mode : prev.mode,
+          reviewed: typeof latestProj?.reviewed === "boolean" ? latestProj.reviewed : prev.reviewed,
+          segments: latestSegs ?? prev.segments,
+        }));
+        showToast(
+          "error",
+          res.error ||
+            `Phiên bản dự án đã cũ. Đã đồng bộ lại bản mới nhất${latestVer !== undefined ? ` (v${latestVer})` : ""} từ máy chủ.`
+        );
+      } else if (res.source === "api" && res.data) {
+        if (typeof res.data.videoId === "number") {
+          setCurrentVideoId(res.data.videoId);
+        }
+        if (typeof res.data.version === "number") {
+          setCurrentVideoVersion(res.data.version);
+        }
+        setData((prev) => ({
+          ...prev,
+          videoId: res.data?.videoId ?? prev.videoId,
+          version: res.data?.version ?? prev.version,
+        }));
         showToast(
           "success",
           `Đã lưu dự án thành công cho user: ${payload.user}!${res.data.cloudUrl ? " Đã đồng bộ Cloudflare R2." : ""}`
@@ -801,7 +852,7 @@ export default function Home() {
     } finally {
       setIsSaving(false);
     }
-  }, [currentUser, data, externalVideoUrl, isSaving, showToast]);
+  }, [currentUser, currentVideoId, currentVideoVersion, data, externalVideoUrl, isSaving, showToast]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -1194,6 +1245,7 @@ export default function Home() {
     const authorizedUrl = await resolveProtectedStreamUrl(newVideo.url);
     setExternalVideoUrl(authorizedUrl);
     setCurrentVideoId(newVideo.videoId);
+    setCurrentVideoVersion(newVideo.segmentsData?.version);
     if (newVideo.sha256) {
       setCurrentVideoHash(newVideo.sha256);
     } else {
@@ -2065,6 +2117,7 @@ export default function Home() {
       setRedoStack([]);
       setCheckedTimelineIds([]);
       setCurrentVideoId(card.videoId);
+      setCurrentVideoVersion(undefined);
 
       setData({
         videoId: card.videoId,
