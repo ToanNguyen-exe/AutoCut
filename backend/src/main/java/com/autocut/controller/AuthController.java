@@ -36,10 +36,13 @@ public class AuthController {
 
     private final AuthService authService;
     private final TicketService ticketService;
+    private final com.autocut.audit.AuditService auditService;
 
-    public AuthController(AuthService authService, TicketService ticketService) {
+    public AuthController(AuthService authService, TicketService ticketService,
+                          com.autocut.audit.AuditService auditService) {
         this.authService = authService;
         this.ticketService = ticketService;
+        this.auditService = auditService;
     }
 
     @PostMapping("/login")
@@ -50,12 +53,30 @@ public class AuthController {
         String email = firstNonBlank(body, "email", "username");
         String password = body != null && body.get("password") != null ? String.valueOf(body.get("password")) : "";
 
-        AuthService.LoginResult result = authService.login(
-                email,
-                password,
-                request != null ? request.getHeader("User-Agent") : null,
-                resolveClientIp(request)
-        );
+        AuthService.LoginResult result;
+        try {
+            result = authService.login(
+                    email,
+                    password,
+                    request != null ? request.getHeader("User-Agent") : null,
+                    resolveClientIp(request)
+            );
+        } catch (RuntimeException ex) {
+            // F08 AC-2: đăng nhập thất bại phải để lại dấu vết — không có user id
+            // nhưng giữ email đã thử, để phát hiện dò mật khẩu.
+            auditService.recordFailure(
+                    com.autocut.audit.AuditService.Actor.anonymous(email),
+                    com.autocut.audit.AuditAction.AUTH_LOGIN_FAILED,
+                    "USER", null,
+                    java.util.Map.of("reason", "BAD_CREDENTIALS"));
+            throw ex;
+        }
+
+        // F08 AC-1: đăng nhập thành công ghi kèm user id.
+        auditService.record(
+                com.autocut.audit.AuditService.Actor.of(result.user().getId(), result.user().getEmail()),
+                com.autocut.audit.AuditAction.AUTH_LOGIN_SUCCESS,
+                "USER", result.user().getId(), java.util.Map.of());
 
         ResponseCookie cookie = buildRefreshCookie(result.refreshToken(),
                 Duration.ofSeconds(AuthService.REFRESH_TOKEN_TTL_SECONDS),
