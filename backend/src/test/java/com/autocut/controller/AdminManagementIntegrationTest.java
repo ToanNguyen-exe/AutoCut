@@ -105,7 +105,7 @@ class AdminManagementIntegrationTest {
         String adminEmail = "admin_" + UUID.randomUUID() + "@autocut.ai";
         String targetEmail = "user_" + UUID.randomUUID() + "@autocut.ai";
         UserEntity admin = createUser(adminEmail, "ADMIN", "AdminPass123");
-        UserEntity member = createUser(targetEmail, "MEMBER", "UserPass123");
+        UserEntity member = createUser(targetEmail, "INSTRUCTOR", "UserPass123");
         String adminToken = loginAs(adminEmail, "AdminPass123");
 
         MvcResult listRes = mvc.perform(get("/api/v1/admin/users")
@@ -119,7 +119,7 @@ class AdminManagementIntegrationTest {
         JsonNode usersArr = objectMapper.readTree(rawListJson).get("users");
         Assertions.assertTrue(usersArr.isArray() && usersArr.size() >= 2);
 
-        // Chỉnh role user thường từ MEMBER -> EDITOR
+        // Chỉnh role user thường từ INSTRUCTOR -> EDITOR
         mvc.perform(patch("/api/v1/admin/users/" + member.getId() + "/role")
                         .header("Authorization", "Bearer " + adminToken)
                         .contentType(MediaType.APPLICATION_JSON)
