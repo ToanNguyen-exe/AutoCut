@@ -124,6 +124,20 @@ public class VideoController {
     /** Kênh quản lý phiên tiến độ AI (AD-10: dùng bean @Scheduled của Spring, fail-fast như accessService). */
     private com.autocut.service.AnalyzeProgressService analyzeProgressService;
 
+    /** F08 — null trong test dựng tay; production luôn có qua {@link #setAuditService}. */
+    private com.autocut.audit.AuditService auditService;
+
+    /** Ghi nhật ký an toàn: thiếu bean (test dựng tay) thì bỏ qua, không NPE. */
+    private void audit(com.autocut.auth.AuthPrincipal principal,
+                       com.autocut.audit.AuditAction action,
+                       String targetType, Object targetId,
+                       java.util.Map<String, Object> metadata) {
+        if (auditService == null) {
+            return;
+        }
+        auditService.record(principal, action, targetType, targetId, metadata);
+    }
+
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ExecutorService exportExecutor = Executors.newFixedThreadPool(4);
     private final Map<String, Map<String, Object>> exportJobs = new ConcurrentHashMap<>();
@@ -213,6 +227,17 @@ public class VideoController {
     @Autowired
     public void setAnalyzeProgressService(com.autocut.service.AnalyzeProgressService analyzeProgressService) {
         this.analyzeProgressService = analyzeProgressService;
+    }
+
+    /**
+     * F08: ghi nhật ký cho các thao tác thay đổi dữ liệu.
+     *
+     * <p>Dùng setter chứ không thêm tham số constructor vì lớp này đã có 6
+     * constructor tiện cho test; thêm tham số sẽ phải sửa toàn bộ.
+     */
+    @Autowired
+    public void setAuditService(com.autocut.audit.AuditService auditService) {
+        this.auditService = auditService;
     }
 
 
@@ -1449,6 +1474,58 @@ public class VideoController {
                 Files.createDirectories(userDir);
             }
 
+            // F00: Kiểm tra videoId + version lạc hậu (Optimistic Concurrency Control)
+            Long requestedVideoId = payload.get("videoId") instanceof Number n ? n.longValue() : null;
+            Object rawVer = payload.containsKey("baseVersion") ? payload.get("baseVersion") : payload.get("version");
+            Long clientVersion = rawVer instanceof Number n ? n.longValue() : null;
+            Long requesterId = principal != null ? principal.userId() : null;
+            VideoEntity targetVideo = null;
+            Long updatedVersion = null;
+
+            if (requestedVideoId != null && videoRepository != null) {
+                Optional<VideoEntity> optVideo = videoRepository.findById(requestedVideoId);
+                if (optVideo.isEmpty()) {
+                    return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                            "status", "ERROR",
+                            "errorCode", "VIDEO_NOT_FOUND",
+                            "error", "Không tìm thấy videoId=" + requestedVideoId
+                    ));
+                }
+                VideoEntity existingVideo = optVideo.get();
+                if (existingVideo.getOwnerId() != null && !existingVideo.getOwnerId().equals(requesterId)) {
+                    return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                            "status", "ERROR",
+                            "errorCode", "VIDEO_NOT_FOUND",
+                            "error", "Không tìm thấy videoId=" + requestedVideoId
+                    ));
+                }
+
+                long currentVersion = existingVideo.getVersion() != null ? existingVideo.getVersion() : 0L;
+                if (clientVersion != null && !clientVersion.equals(currentVersion)) {
+                    Map<String, Object> conflictBody = new LinkedHashMap<>();
+                    conflictBody.put("status", "CONFLICT");
+                    conflictBody.put("errorCode", "VERSION_CONFLICT");
+                    conflictBody.put("error", "Phiên bản dự án đã cũ (client=" + clientVersion + ", latest=" + currentVersion + "). Vui lòng đồng bộ bản mới nhất.");
+                    conflictBody.put("videoId", existingVideo.getId());
+                    conflictBody.put("latestVersion", currentVersion);
+
+                    Path latestSegFile = userDir.resolve("segments.json");
+                    if (Files.exists(latestSegFile)) {
+                        conflictBody.put("latestSegments", objectMapper.readTree(latestSegFile.toFile()));
+                    } else {
+                        conflictBody.put("latestSegments", Collections.emptyList());
+                    }
+                    Path latestProjFile = userDir.resolve("project.json");
+                    if (Files.exists(latestProjFile)) {
+                        conflictBody.put("latestProject", objectMapper.readTree(latestProjFile.toFile()));
+                    } else {
+                        conflictBody.put("latestProject", Map.of("videoId", existingVideo.getId(), "version", currentVersion));
+                    }
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(conflictBody);
+                }
+                targetVideo = existingVideo;
+            }
+
             // 1. Ghi file segments.json
             Path segmentsFile = userDir.resolve("segments.json");
             Object segmentsData = payload.get("segments");
@@ -1497,8 +1574,11 @@ public class VideoController {
             int dbTopicsCount = 0;
             if (segmentPersistenceService != null && segmentsData != null) {
                 try {
-                    String videoTarget = String.valueOf(payload.getOrDefault("video", ""));
-                    Optional<VideoEntity> matchedVideo = segmentPersistenceService.findVideo(videoTarget);
+                    Optional<VideoEntity> matchedVideo = targetVideo != null ? Optional.of(targetVideo) : Optional.empty();
+                    if (matchedVideo.isEmpty()) {
+                        String videoTarget = String.valueOf(payload.getOrDefault("video", ""));
+                        matchedVideo = segmentPersistenceService.findVideo(videoTarget);
+                    }
                     if (matchedVideo.isEmpty()) {
                         matchedVideo = segmentPersistenceService.findVideo(safeLesson);
                     }
@@ -1515,7 +1595,20 @@ public class VideoController {
                 }
             }
 
+            if (targetVideo != null) {
+                long nextVer = (targetVideo.getVersion() != null ? targetVideo.getVersion() : 0L) + 1L;
+                targetVideo.setVersion(nextVer);
+                targetVideo.setUpdatedAt(java.time.Instant.now());
+                VideoEntity saved = videoRepository.save(targetVideo);
+                updatedVersion = saved != null && saved.getVersion() != null ? saved.getVersion() : nextVer;
+            }
+
             log.info("Đã lưu dự án của user '{}' tại: {}", safeUser, userDir.toAbsolutePath());
+
+            // F08: lưu dự án là thao tác biên tập — ghi ai đã lưu bài nào.
+            audit(principal, com.autocut.audit.AuditAction.PROJECT_SAVED, "LESSON", safeLesson,
+                    java.util.Map.of("video", String.valueOf(payload.getOrDefault("video", "")),
+                            "dbTopicsSaved", dbTopicsCount));
 
             Map<String, Object> respMap = new LinkedHashMap<>();
             respMap.put("status", "SAVED");
@@ -1526,6 +1619,12 @@ public class VideoController {
             respMap.put("r2Url", r2Url != null ? r2Url : "");
             respMap.put("cloudUrl", r2Url != null ? r2Url : "");
             respMap.put("dbTopicsSaved", dbTopicsCount);
+            if (targetVideo != null) {
+                respMap.put("videoId", targetVideo.getId());
+            }
+            if (updatedVersion != null) {
+                respMap.put("version", updatedVersion);
+            }
             respMap.put("files", List.of(
                 "output/users/" + safeUser + "/" + safeLesson + "/project.json",
                 "output/users/" + safeUser + "/" + safeLesson + "/segments.json"
@@ -1597,6 +1696,11 @@ public class VideoController {
         // Xoá là sửa nội dung — cần EDIT, không phải chỉ VIEW.
         accessService.require(principal, id, com.autocut.auth.Permission.EDIT);
         boolean deleted = segmentPersistenceService.deleteSegment(id, segmentId);
+        // F08: xoá phân đoạn là thao tác phá huỷ — phải truy được ai làm.
+        if (deleted) {
+            audit(principal, com.autocut.audit.AuditAction.SEGMENTS_SAVED, "VIDEO", id,
+                    java.util.Map.of("operation", "delete-segment", "segmentId", segmentId));
+        }
         SegmentsDTO updated = segmentPersistenceService.getSegmentsFromDatabase(id);
         return ResponseEntity.ok(Map.of(
             "deleted", deleted,
@@ -2109,6 +2213,11 @@ public class VideoController {
         try {
             // F02 FR-7: thư mục output/users/<khoá> lấy từ JWT, không từ body.
             CutJobResponse response = batchVideoCutService.submitCutJob(request, ownerFolderKey(principal));
+            // F08: cắt clip là thao tác tốn tài nguyên, phải có dấu vết ai khởi tạo.
+            audit(principal, com.autocut.audit.AuditAction.CUT_JOB_STARTED, "JOB", response.jobId(),
+                    java.util.Map.of(
+                            "lesson", String.valueOf(request.lesson()),
+                            "segments", request.segments() == null ? 0 : request.segments().size()));
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
