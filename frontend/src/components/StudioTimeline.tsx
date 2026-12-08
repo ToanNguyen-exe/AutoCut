@@ -55,6 +55,7 @@ interface StudioTimelineProps {
   joinedVideos?: JoinedVideoClip[];
   volume?: number;
   isMuted?: boolean;
+  audioPeaks?: number[];
   isMergingSelectedClips?: boolean;
   checkedSegmentIds?: string[];
   onCheckedSegmentIdsChange?: (ids: string[]) => void;
@@ -82,6 +83,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   joinedVideos = [],
   volume = 100,
   isMuted = false,
+  audioPeaks = [],
   isMergingSelectedClips = false,
   checkedSegmentIds: controlledCheckedIds,
   onCheckedSegmentIdsChange,
@@ -402,16 +404,32 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
     return gaps;
   }, [segments, totalDuration]);
 
-  // Biên độ sóng âm theo mật độ lời thoại từ transcript và trạng thái phát
-  const waveformBars = useMemo(
-    () =>
-      buildWaveformBars({
-        count: 96,
-        duration: totalDuration,
-        transcript,
-      }),
-    [totalDuration, transcript]
-  );
+  // Biên độ sóng âm: ưu tiên peaks thật từ Backend, fallback theo mật độ lời thoại từ transcript
+  const waveformBars = useMemo(() => {
+    const count = 96;
+    if (audioPeaks && audioPeaks.length > 0) {
+      const bars: number[] = [];
+      const bucketSize = audioPeaks.length / count;
+      for (let i = 0; i < count; i++) {
+        const startIdx = Math.floor(i * bucketSize);
+        const endIdx = Math.max(startIdx + 1, Math.floor((i + 1) * bucketSize));
+        let maxPeak = 0;
+        for (let j = startIdx; j < endIdx && j < audioPeaks.length; j++) {
+          if (audioPeaks[j] > maxPeak) {
+            maxPeak = audioPeaks[j];
+          }
+        }
+        bars.push(Math.min(100, Math.max(8, Math.round(maxPeak))));
+      }
+      return bars;
+    }
+
+    return buildWaveformBars({
+      count,
+      duration: totalDuration,
+      transcript,
+    });
+  }, [audioPeaks, totalDuration, transcript]);
 
   const isAudioEffectivelyMuted = isMuted || volume <= 0;
 

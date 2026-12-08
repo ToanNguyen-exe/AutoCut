@@ -74,9 +74,34 @@ body {
     var(--wave-delay, 0ms) infinite;
 }
 
+/* Smooth GPU-composited shimmer sweep for AI analysis & export progress bars */
+@keyframes autocut-progress-shimmer {
+  0% {
+    transform: translateX(-100%);
+  }
+  100% {
+    transform: translateX(220%);
+  }
+}
+
+.autocut-progress-shimmer {
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    rgba(255, 255, 255, 0.38) 50%,
+    transparent 100%
+  );
+  animation: autocut-progress-shimmer 1.6s linear infinite;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .autocut-wave-bar-active {
     animation: none;
     will-change: auto;
+  }
+
+  .autocut-progress-shimmer {
+    animation: none;
   }
 }
