@@ -2,6 +2,7 @@ package com.autocut.controller;
 
 
 
+import com.autocut.ai.AiKeyService;
 import com.autocut.dto.Models.Segment;
 
 import com.autocut.dto.Models.SegmentsDTO;
@@ -116,6 +117,7 @@ public class VideoController {
     private final com.autocut.video.VideoConcat videoConcat;
     private final SegmentPersistenceService segmentPersistenceService;
     private final WaveformGenerator waveformGenerator;
+    private final AiKeyService aiKeyService;
 
     /** F02 — null trong test cũ, luôn có trong production. Xem {@link #setAccessService}. */
     private com.autocut.auth.AccessService accessService;
@@ -139,27 +141,27 @@ public class VideoController {
     private final Map<String, Map<String, Object>> exportJobs = new ConcurrentHashMap<>();
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository) {
-        this(cacheService, configService, r2Service, videoRepository, new VideoCutter(new VideoProps(), configService), new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(new VideoCutter(new VideoProps(), configService), r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, new VideoCutter(new VideoProps(), configService), new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(new VideoCutter(new VideoProps(), configService), r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, CutPointService cutPointService) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, CutPointService cutPointService, BatchVideoCutService batchVideoCutService) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, com.autocut.video.VideoConcat videoConcat) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), videoConcat, null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), videoConcat, null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, CutPointService cutPointService, BatchVideoCutService batchVideoCutService, com.autocut.video.VideoConcat videoConcat) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, null, new WaveformGenerator(), null);
     }
 
     public VideoController(
@@ -172,7 +174,21 @@ public class VideoController {
             BatchVideoCutService batchVideoCutService,
             com.autocut.video.VideoConcat videoConcat,
             SegmentPersistenceService segmentPersistenceService) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, segmentPersistenceService, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, segmentPersistenceService, new WaveformGenerator(), null);
+    }
+
+    public VideoController(
+            CacheService cacheService,
+            ConfigService configService,
+            CloudflareR2Service r2Service,
+            VideoRepository videoRepository,
+            VideoCutter videoCutter,
+            CutPointService cutPointService,
+            BatchVideoCutService batchVideoCutService,
+            com.autocut.video.VideoConcat videoConcat,
+            SegmentPersistenceService segmentPersistenceService,
+            WaveformGenerator waveformGenerator) {
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, segmentPersistenceService, waveformGenerator, null);
     }
 
     @Autowired
@@ -186,7 +202,8 @@ public class VideoController {
             BatchVideoCutService batchVideoCutService,
             com.autocut.video.VideoConcat videoConcat,
             @Autowired(required = false) SegmentPersistenceService segmentPersistenceService,
-            @Autowired(required = false) WaveformGenerator waveformGenerator) {
+            @Autowired(required = false) WaveformGenerator waveformGenerator,
+            @Autowired(required = false) AiKeyService aiKeyService) {
         this.cacheService = cacheService;
         this.configService = configService;
         this.r2Service = r2Service;
@@ -197,6 +214,7 @@ public class VideoController {
         this.videoConcat = videoConcat != null ? videoConcat : new com.autocut.video.VideoConcat(new VideoProps());
         this.segmentPersistenceService = segmentPersistenceService;
         this.waveformGenerator = waveformGenerator != null ? waveformGenerator : new WaveformGenerator();
+        this.aiKeyService = aiKeyService;
     }
 
     /**
@@ -980,6 +998,10 @@ public class VideoController {
             pb.environment().put("PYTHONPATH", ".");
 
             pb.environment().put("PYTHONIOENCODING", "utf-8");
+
+            if (aiKeyService != null) {
+                aiKeyService.applyToPythonEnvironment(pb.environment());
+            }
 
             pb.redirectErrorStream(true);
 
