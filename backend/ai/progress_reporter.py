@@ -59,6 +59,7 @@ class FileProgressReporter:
         self.interval_sec: float = max(0.02, float(interval_sec))
 
         self._lock = threading.Lock()
+        self._io_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._ctx_token: Optional[contextvars.Token] = None
@@ -121,7 +122,7 @@ class FileProgressReporter:
             if stage_end is not None:
                 self._stage_end = _clamp(float(stage_end), self._percent, 100.0)
             else:
-                self._stage_end = float(high)
+                self._stage_end = max(self._percent, float(high))
             if message:
                 self._message = str(message).strip()
             self._updated_at = time.time()
@@ -160,8 +161,8 @@ class FileProgressReporter:
         if self._ctx_token is not None:
             try:
                 _ACTIVE_REPORTER.reset(self._ctx_token)
-            except ValueError:
-                pass
+            except ValueError as exc:
+                logger.debug("[Progress] Bo qua loi reset ContextVar khi dong o luong khac: %s", exc)
             self._ctx_token = None
 
     def _stop_thread(self) -> None:
@@ -200,34 +201,37 @@ class FileProgressReporter:
         if target is None:
             return
 
-        serialized = json.dumps(self._build_payload(), ensure_ascii=False, separators=(",", ":"))
-        tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                f.write(serialized)
-                f.flush()
+        # Tuần tự hóa cặp đọc snapshot -> ghi .tmp -> os.replace để luồng định kỳ 5s
+        # không bao giờ ghi đè snapshot cũ lên trạng thái mới hơn (vd: done/error).
+        with self._io_lock:
+            serialized = json.dumps(self._build_payload(), ensure_ascii=False, separators=(",", ":"))
+            tmp_path = target.parent / f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    f.write(serialized)
+                    f.flush()
 
-            last_err: Optional[OSError] = None
-            for attempt in range(_WINDOWS_REPLACE_RETRIES):
-                try:
-                    os.replace(tmp_path, target)
-                    last_err = None
-                    break
-                except OSError as exc:
-                    last_err = exc
-                    if attempt < _WINDOWS_REPLACE_RETRIES - 1:
-                        time.sleep(_WINDOWS_REPLACE_BACKOFF_SEC * (attempt + 1))
-            if last_err is not None:
-                logger.debug("[Progress] Khong the cap nhat file tien do (%s): %s", target.name, last_err)
-        except OSError as exc:
-            logger.debug("[Progress] Bo qua loi ghi file tien do (%s): %s", target.name, exc)
-        finally:
-            if tmp_path.exists():
-                try:
-                    tmp_path.unlink()
-                except OSError:
-                    pass
+                last_err: Optional[OSError] = None
+                for attempt in range(_WINDOWS_REPLACE_RETRIES):
+                    try:
+                        os.replace(tmp_path, target)
+                        last_err = None
+                        break
+                    except OSError as exc:
+                        last_err = exc
+                        if attempt < _WINDOWS_REPLACE_RETRIES - 1:
+                            time.sleep(_WINDOWS_REPLACE_BACKOFF_SEC * (attempt + 1))
+                if last_err is not None:
+                    logger.debug("[Progress] Khong the cap nhat file tien do (%s): %s", target.name, last_err)
+            except OSError as exc:
+                logger.debug("[Progress] Bo qua loi ghi file tien do (%s): %s", target.name, exc)
+            finally:
+                if tmp_path.exists():
+                    try:
+                        tmp_path.unlink()
+                    except OSError as exc:
+                        logger.debug("[Progress] Khong the xoa file tam %s: %s", tmp_path.name, exc)
 
 
 def get_active_reporter() -> Optional[FileProgressReporter]:

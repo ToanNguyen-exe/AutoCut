@@ -486,3 +486,38 @@ export function mapClipServerProgressToOverall(
   );
   return { percent: mappedPercent, stageEnd: mappedStageEnd };
 }
+
+export interface ServerProgressAnchor {
+  percent: number;
+  stage: string | null;
+  stageEnd?: number;
+  message: string;
+  receivedAtMs: number;
+}
+
+/**
+ * Hợp nhất mốc tiến độ mới từ server vào anchor hiện hành.
+ * Nếu `percent`/`stage`/`stageEnd` không tiến thêm (vd: nhịp heartbeat 5s khi LLM đang nghĩ),
+ * giữ nguyên `receivedAtMs` cũ để Sub-stage Creep tiếp tục bò mượt thay vì bị reset về 0.
+ */
+export function mergeServerAnchor(
+  prev: ServerProgressAnchor | null,
+  update: { stage?: string | null; percent: number; stageEnd?: number; message?: string },
+  nowMs: number
+): ServerProgressAnchor {
+  const nextStage = update.stage ?? null;
+  const safePercent = Number.isFinite(update.percent) ? update.percent : prev?.percent ?? 0;
+  const sameOrLower =
+    prev !== null &&
+    safePercent <= prev.percent &&
+    nextStage === prev.stage &&
+    update.stageEnd === prev.stageEnd;
+
+  return {
+    percent: sameOrLower ? prev.percent : safePercent,
+    stage: nextStage,
+    stageEnd: update.stageEnd,
+    message: update.message || prev?.message || "",
+    receivedAtMs: sameOrLower ? prev.receivedAtMs : nowMs,
+  };
+}

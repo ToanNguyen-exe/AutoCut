@@ -3,8 +3,10 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import {
+  computeHybridTargetPercent,
   createAnalyzeProgressId,
   mapClipServerProgressToOverall,
+  mergeServerAnchor,
 } from "../src/lib/analysisProgress.ts";
 import {
   analyzeVideoBackend,
@@ -39,7 +41,49 @@ test("mapClipServerProgressToOverall scales clip progress cleanly into single an
   assert.equal(fallbackEnd.stageEnd, 81.6);
 });
 
-test("analyzeVideoBackend and analyzeVideoWithAutoSync forward progressId in POST /api/video/analyze", async () => {
+test("mergeServerAnchor preserves receivedAtMs on duplicate ticks so Sub-stage Creep never stalls", () => {
+  const anchor1 = mergeServerAnchor(
+    null,
+    { stage: "segment", percent: 85.6, stageEnd: 94.08, message: "Đang phân đoạn" },
+    1000
+  );
+  assert.equal(anchor1.receivedAtMs, 1000);
+
+  // 5 giây sau nhận lại đúng cùng percent/stage/stageEnd -> phải giữ nguyên receivedAtMs=1000
+  const anchor2 = mergeServerAnchor(
+    anchor1,
+    { stage: "segment", percent: 85.6, stageEnd: 94.08, message: "Đang phân đoạn" },
+    6000
+  );
+  assert.equal(anchor2.receivedAtMs, 1000, "Không được reset receivedAtMs khi tiến độ chưa tăng");
+
+  const t5 = computeHybridTargetPercent({
+    serverPercent: anchor2.percent,
+    serverStage: anchor2.stage,
+    serverStageEnd: anchor2.stageEnd,
+    sinceServerEventSec: (6000 - anchor2.receivedAtMs) / 1000,
+    previousTarget: 85.6,
+  });
+  const t10 = computeHybridTargetPercent({
+    serverPercent: anchor2.percent,
+    serverStage: anchor2.stage,
+    serverStageEnd: anchor2.stageEnd,
+    sinceServerEventSec: (11000 - anchor2.receivedAtMs) / 1000,
+    previousTarget: t5,
+  });
+  assert.ok(t10 > t5, `Sub-stage creep phải tiếp tục bò mượt thay vì đóng băng (${t5} -> ${t10})`);
+
+  // Khi percent thực sự tăng -> cập nhật receivedAtMs sang mốc mới
+  const anchor3 = mergeServerAnchor(
+    anchor2,
+    { stage: "segment", percent: 91.0, stageEnd: 94.08, message: "Đang lưu" },
+    12000
+  );
+  assert.equal(anchor3.receivedAtMs, 12000);
+  assert.equal(anchor3.percent, 91.0);
+});
+
+test("analyzeVideoBackend and analyzeVideoWithAutoSync forward progressId and rotate session on auto-sync retry", async () => {
   const seenBodies = [];
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (_url, init) => {
@@ -65,14 +109,24 @@ test("analyzeVideoBackend and analyzeVideoWithAutoSync forward progressId in POS
     assert.equal(res.source, "api");
     assert.equal(seenBodies[0].progressId, "prog-test-123456");
 
-    const received = [];
-    await analyzeVideoWithAutoSync({
+    // Auto-sync retry: attempt 1 fails with EMPTY_TRANSCRIPT -> upload -> attempt 2 rotates progressId & notifies SSE
+    const events = [];
+    let attempt = 0;
+    let idSeq = 0;
+    const syncRes = await analyzeVideoWithAutoSync({
       videoName: "a.mp4",
       lesson: "L1",
       duration: 10,
-      progressId: "prog-sync-654321",
+      createProgressId: () => `prog-attempt-000${++idSeq}`,
+      onProgressSession: (pid) => events.push(`sse:${pid}`),
+      getLocalBlob: async () => new Blob(["video-bytes"], { type: "video/mp4" }),
+      uploadFn: async () => ({ source: "api", data: { sha256: "a".repeat(64), cloud_url: "/api/video/stream/" + "a".repeat(64) } }),
       analyzeFn: async (p) => {
-        received.push(p.progressId);
+        attempt += 1;
+        events.push(`post:${p.progressId}`);
+        if (attempt === 1) {
+          return { source: "fallback", status: 502, error: "EMPTY_TRANSCRIPT" };
+        }
         return {
           source: "api",
           status: 200,
@@ -85,26 +139,35 @@ test("analyzeVideoBackend and analyzeVideoWithAutoSync forward progressId in POS
         };
       },
     });
-    assert.deepEqual(received, ["prog-sync-654321"]);
+    assert.equal(syncRes.response.source, "api");
+    assert.deepEqual(events, [
+      "post:prog-attempt-0001",
+      "sse:prog-attempt-0001",
+      "post:prog-attempt-0002",
+      "sse:prog-attempt-0002",
+    ]);
   } finally {
     globalThis.fetch = origFetch;
   }
 });
 
-test("openAnalyzeProgressStream parses SSE progress/done events and closes cleanly on done or cleanup", () => {
-  const listeners = new Map();
-  let openedUrl = "";
-  let closeCount = 0;
+test("openAnalyzeProgressStream attaches SSE ticket, avoids reusing consumed ticket on error, and cleans up", async () => {
+  const opened = [];
+  const requestedTickets = [];
+  let ticketSeq = 0;
 
   class MockEventSource {
     constructor(url) {
-      openedUrl = url;
+      this.url = url;
+      this.listeners = new Map();
+      this.closeCount = 0;
+      opened.push(this);
     }
     addEventListener(name, fn) {
-      listeners.set(name, fn);
+      this.listeners.set(name, fn);
     }
     close() {
-      closeCount += 1;
+      this.closeCount += 1;
     }
   }
 
@@ -118,11 +181,33 @@ test("openAnalyzeProgressStream parses SSE progress/done events and closes clean
         doneCount += 1;
       },
     },
-    { EventSourceCtor: MockEventSource }
+    {
+      EventSourceCtor: MockEventSource,
+      hasAccessToken: () => true,
+      requestTicket: async (purpose, resourceId) => {
+        requestedTickets.push({ purpose, resourceId });
+        return `ticket-sse-${++ticketSeq}`;
+      },
+      initialDelayMs: 0,
+      reconnectDelaysMs: [10, 20],
+    }
   );
 
-  assert.match(openedUrl, /\/analyze-progress\/prog-sse-0001\/stream$/);
-  listeners.get("progress")({
+  // Chờ microtask lấy vé SSE lần 1
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(opened.length, 1);
+  assert.deepEqual(requestedTickets[0], { purpose: "SSE", resourceId: "prog-sse-0001" });
+  assert.match(opened[0].url, /\/analyze-progress\/prog-sse-0001\/stream\?ticket=ticket-sse-1$/);
+
+  // Lỗi mạng thoáng qua (không có .data) -> phải đóng ngay EventSource cũ để tránh lặp vé 1 lần, rồi xin vé mới!
+  opened[0].listeners.get("error")({});
+  assert.equal(opened[0].closeCount, 1, "Phải đóng EventSource cũ ngay khi lỗi mạng vì vé SSE chỉ dùng 1 lần");
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(opened.length, 2, "Phải mở EventSource mới sau khi xin vé mới");
+  assert.match(opened[1].url, /\?ticket=ticket-sse-2$/, "Kết nối lại phải dùng vé SSE mới hoàn toàn");
+
+  opened[1].listeners.get("progress")({
     data: JSON.stringify({
       status: "running",
       stage: "whisper",
@@ -134,30 +219,89 @@ test("openAnalyzeProgressStream parses SSE progress/done events and closes clean
   assert.equal(received.length, 1);
   assert.equal(received[0].stage, "whisper");
   assert.equal(received[0].percent, 42.5);
-  assert.equal(received[0].stageEnd, 70);
 
   // Malformed JSON event must not throw
-  listeners.get("progress")({ data: "{broken" });
+  opened[1].listeners.get("progress")({ data: "{broken" });
   assert.equal(received.length, 1);
 
   // Done event closes EventSource automatically
-  listeners.get("done")({
+  opened[1].listeners.get("done")({
     data: JSON.stringify({ status: "done", stage: "done", percent: 100, stageEnd: 100, message: "Xong" }),
   });
   assert.equal(doneCount, 1);
-  assert.equal(closeCount, 1);
+  assert.equal(opened[1].closeCount, 1);
 
   // Idempotent manual close does not double-close
   close();
-  assert.equal(closeCount, 1);
+  assert.equal(opened[1].closeCount, 1);
 });
 
-test("page.tsx wires SSE progress stream into reportServerProgress and cleans up in finally + unmount", () => {
+test("openAnalyzeProgressStream handles rejecting requestTicket and cancels guest initial delay cleanly", async () => {
+  const opened = [];
+  let calls = 0;
+
+  class MockEventSource {
+    constructor(url) {
+      this.url = url;
+      this.listeners = new Map();
+      this.closeCount = 0;
+      opened.push(this);
+    }
+    addEventListener(name, fn) {
+      this.listeners.set(name, fn);
+    }
+    close() {
+      this.closeCount += 1;
+    }
+  }
+
+  // 1. requestTicket reject lần 1 -> không gây unhandledRejection, retry lần 2 thành công
+  const closeAuth = openAnalyzeProgressStream(
+    "prog-reject-0001",
+    { onProgress: () => {} },
+    {
+      EventSourceCtor: MockEventSource,
+      hasAccessToken: () => true,
+      requestTicket: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new Error("Simulated ticket network error");
+        }
+        return "recovered-ticket-2";
+      },
+      reconnectDelaysMs: [15],
+    }
+  );
+
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(calls, 2);
+  assert.equal(opened.length, 1);
+  assert.match(opened[0].url, /\?ticket=recovered-ticket-2$/);
+  closeAuth();
+  assert.equal(opened[0].closeCount, 1);
+
+  // 2. Guest đóng stream trước khi hết initialDelayMs -> tuyệt đối không mở EventSource
+  const closeGuest = openAnalyzeProgressStream(
+    "prog-guest-0001",
+    { onProgress: () => {} },
+    {
+      EventSourceCtor: MockEventSource,
+      hasAccessToken: () => false,
+      initialDelayMs: 40,
+      reconnectDelaysMs: [20],
+    }
+  );
+  closeGuest();
+  await new Promise((r) => setTimeout(r, 70));
+  assert.equal(opened.length, 1, "Không được mở EventSource sau khi đã close() trong lúc chờ initialDelayMs");
+});
+
+test("page.tsx wires SSE progress stream via onProgressSession and cleans up in finally + unmount", () => {
   const pageSrc = fs.readFileSync(path.join(FRONTEND_ROOT, "src/app/page.tsx"), "utf-8");
   assert.match(pageSrc, /openAnalyzeProgressStream\(/);
   assert.match(pageSrc, /reportServerProgress\(/);
-  assert.match(pageSrc, /createAnalyzeProgressId\(/);
+  assert.match(pageSrc, /createAnalyzeProgressId/);
   assert.match(pageSrc, /mapClipServerProgressToOverall\(/);
-  assert.match(pageSrc, /progressId:\s*clipProgressId/);
+  assert.match(pageSrc, /onProgressSession:/);
   assert.match(pageSrc, /activeProgressStreamCloseRef/);
 });

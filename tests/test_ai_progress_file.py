@@ -208,3 +208,89 @@ def test_cli_run_backend_analysis_writes_progress_file_to_done(tmp_path: Path, m
     final_prog = _read_json(prog_file)
     assert final_prog["status"] == "done"
     assert final_prog["percent"] == 100
+
+
+def test_concurrent_flush_cannot_overwrite_done_with_stale_running_snapshot(tmp_path: Path):
+    """[Fix #5] Luồng ghi định kỳ 5s đang dở tay không được phép ghi đè `running` lên `done`."""
+    import threading
+
+    progress_file = tmp_path / "race.json"
+    real_replace = os.replace
+    periodic_entered = threading.Event()
+    release_periodic = threading.Event()
+    first_replace_done = {"flag": False}
+
+    def slow_first_periodic_replace(src, dst):
+        # Chặn duy nhất lượt ghi từ thread khác main (mô phỏng luồng nền 5s bị preempt trước os.replace)
+        if threading.current_thread().name == "sim-periodic" and not first_replace_done["flag"]:
+            first_replace_done["flag"] = True
+            periodic_entered.set()
+            release_periodic.wait(timeout=2.0)
+        return real_replace(src, dst)
+
+    with FileProgressReporter(progress_file, interval_sec=60.0) as reporter:
+        reporter.update("whisper", 0.5, "Đang bóc băng")
+        with patch("backend.ai.progress_reporter.os.replace", side_effect=slow_first_periodic_replace):
+            bg = threading.Thread(target=reporter._flush_snapshot, name="sim-periodic")
+            bg.start()
+            assert periodic_entered.wait(timeout=1.0)
+
+            done_thread = threading.Thread(target=lambda: reporter.mark_done("Hoàn tất"), name="sim-done")
+            done_thread.start()
+            # Cho done_thread có cơ hội chạy tới lock rồi thả luồng periodic
+            time.sleep(0.05)
+            release_periodic.set()
+            bg.join(timeout=2.0)
+            done_thread.join(timeout=2.0)
+
+    final_data = _read_json(progress_file)
+    assert final_data["status"] == "done", f"Snapshot cũ đã ghi đè done: {final_data}"
+    assert final_data["percent"] == 100
+
+
+def test_groq_chunk_count_handles_tiny_fractional_remainder_without_overflow(tmp_path: Path, monkeypatch):
+    """[Fix #9] Thời lượng vượt bội số chunk_len_sec < 0.001s không được báo sai 'phần 3/2'."""
+    from backend.ai import groq_service
+
+    audio_file = tmp_path / "tiny_over.mp3"
+    audio_file.write_bytes(b"fake")
+    messages: list[str] = []
+
+    monkeypatch.setattr(groq_service.subprocess, "run", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        groq_service,
+        "call_groq_whisper_api",
+        lambda *a, **kw: {"segments": [{"start": 0.0, "end": 1.0, "text": "ok"}]},
+    )
+
+    prog_file = tmp_path / "groq_prog.json"
+    with FileProgressReporter(prog_file, interval_sec=60.0) as rep:
+        orig_update = rep.update
+
+        def spy_update(stage, ratio=0.0, message="", **kw):
+            if message:
+                messages.append(message)
+            return orig_update(stage, ratio, message, **kw)
+
+        monkeypatch.setattr(rep, "update", spy_update)
+        groq_service.transcribe_audio_in_chunks(
+            audio_path=str(audio_file),
+            api_key="dummy",
+            total_duration=1200.0005,
+            chunk_len_sec=600.0,
+        )
+
+    assert any("1/3" in m for m in messages), f"Phải tính đúng 3 phần, nhận: {messages}"
+    assert any("3/3" in m for m in messages), f"Phần cuối phải là 3/3, nhận: {messages}"
+    assert not any("/2" in m for m in messages), f"Không được báo sai mẫu số /2: {messages}"
+
+
+def test_stage_end_never_drops_below_percent_on_late_previous_stage_update(tmp_path: Path):
+    """[Fix #5] Lời gọi muộn từ chặng trước không được làm stageEnd < percent."""
+    progress_file = tmp_path / "stage_end_invariant.json"
+    with FileProgressReporter(progress_file, interval_sec=60.0) as reporter:
+        reporter.update("refine", 0.4, "Đang tinh chỉnh")  # 70 + 15*0.4 = 76%
+        reporter.update("whisper", 0.5, "Gói muộn của whisper", force_flush=True)
+        snap = _read_json(progress_file)
+        assert snap["percent"] >= 76.0
+        assert snap["stageEnd"] >= snap["percent"], f"stageEnd không được nhỏ hơn percent: {snap}"

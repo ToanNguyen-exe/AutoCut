@@ -1,12 +1,16 @@
 package com.autocut.service;
 
+import com.autocut.auth.AuthException;
+import com.autocut.auth.AuthPrincipal;
 import com.autocut.video.SafePaths;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
@@ -17,14 +21,14 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.time.Instant;
+import java.util.Comparator;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
-import java.util.concurrent.Executors;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.TimeUnit;
+import java.util.Objects;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Pattern;
@@ -33,12 +37,17 @@ import java.util.regex.Pattern;
  * Đọc tệp JSON tiến độ mà Python AI ghi định kỳ mỗi 5 giây (`cache/progress/<progressId>.json`)
  * và đẩy chủ động lên trình duyệt qua Server-Sent Events ({@link SseEmitter}).
  *
- * <p>Đảm bảo:
+ * <p>Tuân thủ đầy đủ quy chuẩn dự án:
  * <ul>
- *   <li>Chặn Path Traversal qua regex chặt + {@link SafePaths#resolveWithin(Path, String)} (F04).</li>
- *   <li>Chịu lỗi đọc tạm thời khi Windows đang đổi tên tệp atomic (giữ nguyên snapshot gần nhất).</li>
- *   <li>Tự gửi heartbeat `: ping` mỗi 15 giây, tự đóng kết nối khi gặp {@code done}/{@code error}
- *       và tự dọn tệp cũ sau khi hoàn tất.</li>
+ *   <li><b>AD-10:</b> KHÔNG tự tạo {@code ExecutorService} / {@code ScheduledExecutorService};
+ *       mọi lịch quét SSE và dọn tệp dùng {@code @Scheduled} của Spring.</li>
+ *   <li><b>F02 / AD-2:</b> Gắn chủ sở hữu ({@code ownerId}) cho mỗi {@code progressId};
+ *       người lạ hoặc phiên không tồn tại luôn nhận 404 {@code PROGRESS_NOT_FOUND}
+ *       và không thể ghi đè phiên đang chạy của người khác.</li>
+ *   <li><b>F04:</b> Chặn Path Traversal qua regex chặt + {@link SafePaths#resolveWithin(Path, String)}.</li>
+ *   <li><b>F10:</b> Giới hạn tối đa kết nối SSE toàn hệ thống (500, vượt trả 503) và mỗi người dùng
+ *       (10, tự đóng kết nối cũ nhất); chỉ đẩy {@code event:progress} khi trạng thái hiển thị
+ *       thực sự thay đổi (giữ sống bằng heartbeat {@code : ping}).</li>
  * </ul>
  */
 @Service
@@ -47,18 +56,39 @@ public class AnalyzeProgressService {
     private static final Logger log = LoggerFactory.getLogger(AnalyzeProgressService.class);
 
     private static final Pattern PROGRESS_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9-]{8,64}$");
-    public static final long DEFAULT_POLL_INTERVAL_MS = 1_500L;
     public static final long DEFAULT_SSE_TIMEOUT_MS = 10 * 60 * 1_000L;
-    private static final long HEARTBEAT_INTERVAL_MS = 15_000L;
-    private static final long STALE_FILE_TTL_MS = 60 * 60 * 1_000L;
-    private static final long FINISHED_CLEANUP_DELAY_SEC = 45L;
+    public static final long HEARTBEAT_INTERVAL_MS = 15_000L;
+    public static final long STALE_FILE_TTL_MS = 60 * 60 * 1_000L;
+    public static final long FINISHED_CLEANUP_DELAY_MS = 45_000L;
+    public static final int DEFAULT_MAX_GLOBAL_STREAMS = 500;
+    public static final int DEFAULT_MAX_STREAMS_PER_OWNER = 10;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
-    private final AtomicInteger activeStreams = new AtomicInteger(0);
-    private volatile ScheduledExecutorService scheduler;
+    private final ConcurrentHashMap<String, ProgressSession> sessions = new ConcurrentHashMap<>();
+    private final Set<ActiveStream> activeStreams = ConcurrentHashMap.newKeySet();
+    private final Set<Path> knownProgressDirs = ConcurrentHashMap.newKeySet();
+    private final Object streamCapacityLock = new Object();
+
+    private final int maxGlobalStreams;
+    private final int maxStreamsPerOwner;
+    private final long finishedCleanupDelayMs;
+
+    public AnalyzeProgressService() {
+        this(DEFAULT_MAX_GLOBAL_STREAMS, DEFAULT_MAX_STREAMS_PER_OWNER, FINISHED_CLEANUP_DELAY_MS);
+    }
+
+    AnalyzeProgressService(int maxGlobalStreams, int maxStreamsPerOwner, long finishedCleanupDelayMs) {
+        this.maxGlobalStreams = Math.max(1, maxGlobalStreams);
+        this.maxStreamsPerOwner = Math.max(1, maxStreamsPerOwner);
+        this.finishedCleanupDelayMs = Math.max(0L, finishedCleanupDelayMs);
+    }
 
     public int getActiveStreamCount() {
-        return activeStreams.get();
+        return activeStreams.size();
+    }
+
+    public int getTrackedSessionCount() {
+        return sessions.size();
     }
 
     public record ProgressSnapshot(
@@ -69,6 +99,55 @@ public class AnalyzeProgressService {
             String message,
             double updatedAt
     ) {
+        /**
+         * Chỉ so sánh các trường hiển thị (bỏ qua {@code updatedAt}) để nhịp ghi heartbeat 5s
+         * của Python khi % chưa đổi không bắn trùng sự kiện làm reset Sub-stage Creep ở Frontend.
+         */
+        public boolean hasSameVisibleState(ProgressSnapshot other) {
+            if (other == null) {
+                return false;
+            }
+            return Objects.equals(status, other.status)
+                    && Objects.equals(stage, other.stage)
+                    && Double.compare(percent, other.percent) == 0
+                    && Double.compare(stageEnd, other.stageEnd) == 0
+                    && Objects.equals(message, other.message);
+        }
+    }
+
+    private static final class ProgressSession {
+        final String progressId;
+        final Path progressFile;
+        final Long ownerId;
+        final long createdAtMs;
+        final AtomicLong cleanupAtMs = new AtomicLong(0L);
+
+        ProgressSession(String progressId, Path progressFile, Long ownerId, long createdAtMs) {
+            this.progressId = progressId;
+            this.progressFile = progressFile;
+            this.ownerId = ownerId;
+            this.createdAtMs = createdAtMs;
+        }
+    }
+
+    private static final class ActiveStream {
+        final String progressId;
+        final Path progressFile;
+        final String ownerKey;
+        final SseEmitter emitter;
+        final long openedAtMs;
+        final AtomicBoolean closed = new AtomicBoolean(false);
+        final AtomicReference<ProgressSnapshot> lastSent = new AtomicReference<>(null);
+        final AtomicLong lastActivityMs;
+
+        ActiveStream(String progressId, Path progressFile, String ownerKey, SseEmitter emitter, long nowMs) {
+            this.progressId = progressId;
+            this.progressFile = progressFile;
+            this.ownerKey = ownerKey;
+            this.emitter = emitter;
+            this.openedAtMs = nowMs;
+            this.lastActivityMs = new AtomicLong(nowMs);
+        }
     }
 
     public boolean isValidProgressId(String progressId) {
@@ -94,15 +173,50 @@ public class AnalyzeProgressService {
         );
     }
 
-    public Path prepareProgressFile(Path projectRoot, String progressId) throws IOException {
+    /**
+     * Đăng ký phiên tiến độ mới gắn chủ sở hữu ({@code principal}) và khởi tạo tệp JSON ban đầu.
+     *
+     * <p>Chống chiếm đoạt phiên: nếu {@code progressId} đang tồn tại và thuộc người dùng khác,
+     * tuyệt đối không ghi đè tệp của họ mà ghi log cảnh báo và trả {@code null}.
+     */
+    public Path registerSession(Path projectRoot, String progressId, AuthPrincipal principal) throws IOException {
+        if (!isValidProgressId(progressId)) {
+            return null;
+        }
         Path file = resolveProgressFile(projectRoot, progressId);
         Path dir = file.getParent();
-        if (dir != null) {
-            Files.createDirectories(dir);
-            purgeStaleFiles(dir, STALE_FILE_TTL_MS);
+        Long callerId = principal != null ? principal.userId() : null;
+        long nowMs = System.currentTimeMillis();
+
+        AtomicBoolean rejected = new AtomicBoolean(false);
+        ProgressSession created = new ProgressSession(progressId, file, callerId, nowMs);
+        sessions.compute(progressId, (id, existing) -> {
+            // Chỉ cho phép ghi đè nếu cùng đúng chủ sở hữu (kể cả ADMIN cũng không vô tình ghi đè phiên user khác)
+            if (existing != null && !Objects.equals(existing.ownerId, callerId)) {
+                rejected.set(true);
+                return existing;
+            }
+            return created;
+        });
+
+        if (rejected.get()) {
+            log.warn("Từ chối ghi đè progressId '{}' vì đang thuộc chủ sở hữu khác (caller={}).",
+                    progressId, callerId);
+            return null;
         }
-        writeAtomic(file, startingSnapshot());
-        return file;
+
+        try {
+            if (dir != null) {
+                Files.createDirectories(dir);
+                knownProgressDirs.add(dir);
+                purgeStaleFiles(dir, STALE_FILE_TTL_MS);
+            }
+            writeAtomic(file, startingSnapshot());
+            return file;
+        } catch (IOException ex) {
+            sessions.remove(progressId, created);
+            throw ex;
+        }
     }
 
     public ProgressSnapshot readSnapshot(Path progressFile, ProgressSnapshot fallback) {
@@ -132,16 +246,23 @@ public class AnalyzeProgressService {
             return new ProgressSnapshot(status, stage, percent, stageEnd, message, updatedAt);
         } catch (IOException ex) {
             // Lỗi đọc/parse thoáng qua khi Python đang os.replace trên Windows -> giữ nguyên mốc gần nhất
-            log.debug("Bo qua loi doc tam file tien do {}: {}", progressFile.getFileName(), ex.getMessage());
+            log.debug("Bỏ qua lỗi đọc tạm file tiến độ {}: {}", progressFile.getFileName(), ex.getMessage());
             return safeFallback;
         }
     }
 
-    public void markTerminal(Path progressFile, boolean success, String message) {
-        if (progressFile == null) {
+    public void markTerminal(String progressId, Path progressFile, boolean success, String message) {
+        Path target = progressFile;
+        if (target == null && progressId != null) {
+            ProgressSession session = sessions.get(progressId);
+            if (session != null) {
+                target = session.progressFile;
+            }
+        }
+        if (target == null) {
             return;
         }
-        ProgressSnapshot current = readSnapshot(progressFile, startingSnapshot());
+        ProgressSnapshot current = readSnapshot(target, startingSnapshot());
         String safeMsg = (message != null && !message.isBlank()) ? message.trim() : current.message();
         ProgressSnapshot terminal = success
                 ? new ProgressSnapshot(
@@ -161,26 +282,134 @@ public class AnalyzeProgressService {
                 Instant.now().toEpochMilli() / 1000.0
         );
         try {
-            writeAtomic(progressFile, terminal);
+            writeAtomic(target, terminal);
         } catch (IOException ex) {
-            log.debug("Khong the ghi trang thai ket thuc cho {}: {}", progressFile.getFileName(), ex.getMessage());
+            log.warn("Không thể ghi trạng thái kết thúc cho {}: {}", target.getFileName(), ex.getMessage());
+        }
+        // Đẩy ngay trạng thái terminal cho các stream đang theo dõi phiên này (không phải chờ nhịp poll kế tiếp)
+        if (progressId != null) {
+            for (ActiveStream stream : activeStreams) {
+                if (progressId.equals(stream.progressId)) {
+                    pollSingleStream(stream);
+                }
+            }
         }
     }
 
-    public void scheduleCleanup(Path progressFile) {
-        if (progressFile == null) {
+    public void scheduleCleanup(String progressId) {
+        if (progressId == null || progressId.isBlank()) {
             return;
         }
-        try {
-            getScheduler().schedule(() -> {
-                try {
-                    Files.deleteIfExists(progressFile);
-                } catch (IOException ignored) {
-                    // File sẽ được purgeStaleFiles dọn ở lượt kế tiếp
-                }
-            }, FINISHED_CLEANUP_DELAY_SEC, TimeUnit.SECONDS);
-        } catch (RuntimeException ignored) {
-            // Scheduler đã shutdown khi app dừng
+        ProgressSession session = sessions.get(progressId);
+        if (session != null) {
+            long dueAt = System.currentTimeMillis() + finishedCleanupDelayMs;
+            session.cleanupAtMs.set(dueAt);
+        }
+    }
+
+    /**
+     * Mở kênh SSE có kiểm quyền F02/AD-2 và giới hạn số kết nối đồng thời F10.
+     *
+     * @throws AuthException 400 nếu {@code progressId} sai định dạng, 404 nếu phiên không tồn tại
+     *                       hoặc không thuộc người gọi, 503 nếu máy chủ chạm trần kết nối SSE.
+     */
+    public SseEmitter openAuthorizedStream(String progressId, AuthPrincipal principal) {
+        return openAuthorizedStream(progressId, principal, DEFAULT_SSE_TIMEOUT_MS);
+    }
+
+    SseEmitter openAuthorizedStream(String progressId, AuthPrincipal principal, long timeoutMs) {
+        if (!isValidProgressId(progressId)) {
+            throw new AuthException(
+                    HttpStatus.BAD_REQUEST,
+                    "INVALID_PROGRESS_ID",
+                    "Mã tiến trình không hợp lệ."
+            );
+        }
+
+        ProgressSession session = sessions.get(progressId);
+        if (session == null || !canAccessSession(session, principal)) {
+            // AD-2: không để lộ phiên có tồn tại hay không -> luôn trả 404
+            throw new AuthException(
+                    HttpStatus.NOT_FOUND,
+                    "PROGRESS_NOT_FOUND",
+                    "Không tìm thấy tiến trình phân tích."
+            );
+        }
+
+        String ownerKey = ownerKeyOf(principal);
+        long safeTimeoutMs = Math.max(1_000L, timeoutMs);
+        SseEmitter emitter = new SseEmitter(safeTimeoutMs);
+        ActiveStream stream = new ActiveStream(
+                progressId,
+                session.progressFile,
+                ownerKey,
+                emitter,
+                System.currentTimeMillis()
+        );
+
+        synchronized (streamCapacityLock) {
+            evictExcessOwnerStreams(ownerKey);
+            if (activeStreams.size() >= maxGlobalStreams) {
+                throw new AuthException(
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                        "SSE_CAPACITY_EXCEEDED",
+                        "Hệ thống đang có quá nhiều kết nối theo dõi tiến độ. Vui lòng thử lại sau."
+                );
+            }
+            activeStreams.add(stream);
+        }
+
+        Runnable cleanup = () -> closeStream(stream, false);
+        emitter.onCompletion(cleanup);
+        emitter.onTimeout(() -> closeStream(stream, true));
+        emitter.onError(err -> {
+            if (err != null) {
+                log.debug("Kết nối SSE tiến độ '{}' gặp lỗi: {}", progressId, err.getMessage());
+            }
+            closeStream(stream, false);
+        });
+
+        // Gửi ngay trạng thái hiện tại khi vừa kết nối
+        pollSingleStream(stream);
+        return emitter;
+    }
+
+    /**
+     * AD-10: dùng {@code @Scheduled} của Spring thay vì tự khởi tạo {@code ScheduledExecutorService}.
+     */
+    @Scheduled(fixedDelayString = "${autocut.progress.poll-interval-ms:1500}")
+    public void pollActiveStreams() {
+        if (activeStreams.isEmpty()) {
+            return;
+        }
+        for (ActiveStream stream : List.copyOf(activeStreams)) {
+            pollSingleStream(stream);
+        }
+    }
+
+    /**
+     * AD-10: dọn tệp tiến độ đã kết thúc quá hạn và các tệp mồ côi cũ hơn 1 giờ bằng {@code @Scheduled}.
+     */
+    @Scheduled(fixedDelayString = "${autocut.progress.cleanup-interval-ms:30000}")
+    public void cleanupExpiredSessions() {
+        long nowMs = System.currentTimeMillis();
+        for (Map.Entry<String, ProgressSession> entry : List.copyOf(sessions.entrySet())) {
+            ProgressSession session = entry.getValue();
+            long cleanupAt = session.cleanupAtMs.get();
+            boolean finishedAndDue = cleanupAt > 0L && nowMs >= cleanupAt;
+            boolean expiredByTtl = (nowMs - session.createdAtMs) >= STALE_FILE_TTL_MS;
+            if (!finishedAndDue && !expiredByTtl) {
+                continue;
+            }
+            sessions.remove(entry.getKey(), session);
+            try {
+                Files.deleteIfExists(session.progressFile);
+            } catch (IOException ex) {
+                log.debug("Chưa thể xóa tệp tiến độ {}: {}", session.progressFile.getFileName(), ex.getMessage());
+            }
+        }
+        for (Path dir : List.copyOf(knownProgressDirs)) {
+            purgeStaleFiles(dir, STALE_FILE_TTL_MS);
         }
     }
 
@@ -195,138 +424,121 @@ public class AnalyzeProgressService {
                     if (Files.getLastModifiedTime(p).toMillis() < cutoffMs) {
                         Files.deleteIfExists(p);
                     }
-                } catch (IOException ignored) {
-                    // Bỏ qua file đang được tiến trình khác giữ
+                } catch (IOException ex) {
+                    log.debug("Bỏ qua tệp tiến độ đang bị khóa {}: {}", p.getFileName(), ex.getMessage());
                 }
             });
-        } catch (IOException ignored) {
-            // Bỏ qua nếu thư mục chưa sẵn sàng
+        } catch (IOException ex) {
+            log.debug("Không thể duyệt thư mục tiến độ {}: {}", progressDir, ex.getMessage());
         }
     }
 
-    public SseEmitter openStream(Path progressFile) {
-        return openStream(progressFile, DEFAULT_POLL_INTERVAL_MS, DEFAULT_SSE_TIMEOUT_MS);
+    @PreDestroy
+    public void onShutdown() {
+        for (ActiveStream stream : List.copyOf(activeStreams)) {
+            closeStream(stream, true);
+        }
     }
 
-    public SseEmitter openStream(Path progressFile, long pollIntervalMs, long timeoutMs) {
-        long safePollMs = Math.max(25L, pollIntervalMs);
-        long safeTimeoutMs = Math.max(1_000L, timeoutMs);
-        SseEmitter emitter = new SseEmitter(safeTimeoutMs);
-
-        AtomicBoolean closed = new AtomicBoolean(false);
-        AtomicReference<ProgressSnapshot> lastSent = new AtomicReference<>(null);
-        AtomicLong lastActivityMs = new AtomicLong(System.currentTimeMillis());
-        AtomicReference<ScheduledFuture<?>> taskRef = new AtomicReference<>(null);
-        activeStreams.incrementAndGet();
-
-        Runnable stopTask = () -> {
-            if (!closed.compareAndSet(false, true)) {
-                return;
-            }
-            activeStreams.decrementAndGet();
-            ScheduledFuture<?> f = taskRef.getAndSet(null);
-            if (f != null) {
-                f.cancel(false);
-            }
-        };
-
-        emitter.onCompletion(stopTask);
-        emitter.onTimeout(() -> {
-            stopTask.run();
-            emitter.complete();
-        });
-        emitter.onError(err -> stopTask.run());
-
-        Runnable pollOnce = () -> {
-            if (closed.get()) {
+    private void pollSingleStream(ActiveStream stream) {
+        if (stream.closed.get()) {
+            activeStreams.remove(stream);
+            return;
+        }
+        // Đồng bộ theo từng stream để markTerminal() và @Scheduled không gửi trùng khung SSE
+        synchronized (stream) {
+            if (stream.closed.get()) {
+                activeStreams.remove(stream);
                 return;
             }
             try {
-                ProgressSnapshot prev = lastSent.get();
-                ProgressSnapshot current = readSnapshot(progressFile, prev);
+                ProgressSnapshot prev = stream.lastSent.get();
+                ProgressSnapshot current = readSnapshot(stream.progressFile, prev);
                 long nowMs = System.currentTimeMillis();
 
-                boolean changed = prev == null || !current.equals(prev);
-                if (changed) {
-                    lastSent.set(current);
-                    lastActivityMs.set(nowMs);
-                    emitter.send(SseEmitter.event()
+                boolean visibleChanged = prev == null || !current.hasSameVisibleState(prev);
+                if (visibleChanged) {
+                    stream.lastSent.set(current);
+                    stream.lastActivityMs.set(nowMs);
+                    stream.emitter.send(SseEmitter.event()
                             .name("progress")
                             .data(toPayload(current), MediaType.APPLICATION_JSON));
 
                     if ("done".equals(current.status())) {
-                        emitter.send(SseEmitter.event()
+                        stream.emitter.send(SseEmitter.event()
                                 .name("done")
                                 .data(toPayload(current), MediaType.APPLICATION_JSON));
-                        stopTask.run();
-                        emitter.complete();
+                        closeStream(stream, true);
                         return;
                     }
                     if ("error".equals(current.status())) {
-                        emitter.send(SseEmitter.event()
+                        stream.emitter.send(SseEmitter.event()
                                 .name("error")
                                 .data(toPayload(current), MediaType.APPLICATION_JSON));
-                        stopTask.run();
-                        emitter.complete();
+                        closeStream(stream, true);
                         return;
                     }
-                } else if (nowMs - lastActivityMs.get() >= HEARTBEAT_INTERVAL_MS) {
-                    lastActivityMs.set(nowMs);
-                    emitter.send(SseEmitter.event().comment("ping"));
+                } else if (nowMs - stream.lastActivityMs.get() >= HEARTBEAT_INTERVAL_MS) {
+                    stream.lastActivityMs.set(nowMs);
+                    stream.emitter.send(SseEmitter.event().comment("ping"));
                 }
-            } catch (IOException | IllegalStateException ex) {
-                // Client đóng tab hoặc kết nối SSE bị ngắt -> dừng task sạch sẽ
-                stopTask.run();
-                try {
-                    emitter.complete();
-                } catch (Exception ignored) {
-                    // Đã hoàn tất
-                }
+            } catch (IOException | RuntimeException ex) {
+                log.debug("Đóng kênh SSE tiến độ '{}' do lỗi gửi hoặc ngắt kết nối: {}",
+                        stream.progressId, ex.getMessage());
+                closeStream(stream, true);
             }
-        };
-
-        // Gửi ngay trạng thái hiện tại ngay khi mở stream
-        pollOnce.run();
-        if (!closed.get()) {
-            ScheduledFuture<?> future = getScheduler().scheduleWithFixedDelay(
-                    pollOnce,
-                    safePollMs,
-                    safePollMs,
-                    TimeUnit.MILLISECONDS
-            );
-            taskRef.set(future);
-            if (closed.get()) {
-                future.cancel(false);
-            }
-        }
-
-        return emitter;
-    }
-
-    @PreDestroy
-    public void shutdown() {
-        ScheduledExecutorService exec = this.scheduler;
-        if (exec != null) {
-            this.scheduler = null;
-            exec.shutdownNow();
         }
     }
 
-    private ScheduledExecutorService getScheduler() {
-        ScheduledExecutorService current = this.scheduler;
-        if (current != null && !current.isShutdown()) {
-            return current;
+    private void evictExcessOwnerStreams(String ownerKey) {
+        List<ActiveStream> owned = activeStreams.stream()
+                .filter(s -> !s.closed.get() && ownerKey.equals(s.ownerKey))
+                .sorted(Comparator.comparingLong(s -> s.openedAtMs))
+                .toList();
+        int toEvict = owned.size() - maxStreamsPerOwner + 1;
+        for (int i = 0; i < toEvict && i < owned.size(); i++) {
+            ActiveStream oldest = owned.get(i);
+            log.debug("Đóng kết nối SSE cũ nhất của '{}' để giữ giới hạn {} kết nối/người dùng.",
+                    ownerKey, maxStreamsPerOwner);
+            closeStream(oldest, true);
         }
-        synchronized (this) {
-            if (this.scheduler == null || this.scheduler.isShutdown()) {
-                this.scheduler = Executors.newScheduledThreadPool(2, r -> {
-                    Thread t = new Thread(r, "autocut-analyze-progress-sse");
-                    t.setDaemon(true);
-                    return t;
-                });
+    }
+
+    private void closeStream(ActiveStream stream, boolean completeEmitter) {
+        if (!stream.closed.compareAndSet(false, true)) {
+            activeStreams.remove(stream);
+            return;
+        }
+        activeStreams.remove(stream);
+        if (completeEmitter) {
+            try {
+                stream.emitter.complete();
+            } catch (IllegalStateException ex) {
+                log.debug("SseEmitter cho '{}' đã hoàn tất trước đó: {}", stream.progressId, ex.getMessage());
             }
-            return this.scheduler;
         }
+    }
+
+    private static boolean canAccessSession(ProgressSession session, AuthPrincipal principal) {
+        if (isSystemAdmin(principal)) {
+            return true;
+        }
+        if (session.ownerId != null) {
+            return principal != null && session.ownerId.equals(principal.userId());
+        }
+        // Phiên do khách (chưa đăng nhập) tạo chỉ cho phép khách (principal == null) truy cập
+        return principal == null;
+    }
+
+    private static boolean isSystemAdmin(AuthPrincipal principal) {
+        return principal != null && "ADMIN".equalsIgnoreCase(principal.role());
+    }
+
+    private static String ownerKeyOf(AuthPrincipal principal) {
+        if (principal != null && principal.userId() != null) {
+            return "user:" + principal.userId();
+        }
+        return "guest";
     }
 
     private void writeAtomic(Path target, ProgressSnapshot snapshot) throws IOException {
@@ -341,13 +553,15 @@ public class AnalyzeProgressService {
             try {
                 Files.move(tmp, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
             } catch (AtomicMoveNotSupportedException ex) {
+                log.debug("Hệ thống tệp không hỗ trợ ATOMIC_MOVE cho {}, dùng REPLACE_EXISTING: {}",
+                        target.getFileName(), ex.getMessage());
                 Files.move(tmp, target, StandardCopyOption.REPLACE_EXISTING);
             }
         } finally {
             try {
                 Files.deleteIfExists(tmp);
-            } catch (IOException ignored) {
-                // Bỏ qua
+            } catch (IOException ex) {
+                log.debug("Không thể xóa tệp tạm {}: {}", tmp.getFileName(), ex.getMessage());
             }
         }
     }

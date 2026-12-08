@@ -5,6 +5,7 @@ Bóc băng âm thanh siêu tốc (~1-3 giây) trực tiếp từ Groq Cloud mà 
 
 import os
 import re
+import math
 import json
 import logging
 import shutil
@@ -266,7 +267,7 @@ def transcribe_audio_in_chunks(
     start_sec = 0.0
     eff_overlap = max(0.0, min(overlap_sec, chunk_len_sec * 0.25))
 
-    total_chunks = max(1, int((total_duration + chunk_len_sec - 0.001) // chunk_len_sec))
+    total_chunks = max(1, math.ceil(total_duration / chunk_len_sec))
     try:
         from .progress_reporter import report_progress
     except (ImportError, ValueError):
@@ -278,12 +279,13 @@ def transcribe_audio_in_chunks(
         curr_len = max(0.1, nominal_end - chunk_start)
         chunk_file = CACHE_DIR / f"chunk_{os.getpid()}_{chunk_idx}.mp3"
 
-        chunk_start_ratio = chunk_idx / total_chunks
-        chunk_end_percent = 10.0 + 60.0 * ((chunk_idx + 1) / total_chunks)
+        display_chunk_no = min(chunk_idx + 1, total_chunks)
+        chunk_start_ratio = min(1.0, chunk_idx / total_chunks)
+        chunk_end_percent = 10.0 + 60.0 * min(1.0, display_chunk_no / total_chunks)
         report_progress(
             "whisper",
             chunk_start_ratio,
-            f"Đang bóc băng phần {chunk_idx + 1}/{total_chunks}...",
+            f"Đang bóc băng phần {display_chunk_no}/{total_chunks}...",
             stage_end=chunk_end_percent,
             force_flush=(chunk_idx == 0),
         )

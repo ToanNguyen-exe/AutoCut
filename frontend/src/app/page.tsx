@@ -1426,30 +1426,34 @@ export default function Home() {
         let clipSegments: Segment[] = [];
 
         // 1. ƯU TIÊN SỐ 1: Gọi trực tiếp Backend AI Spring Boot (/api/video/analyze) để chạy Gemini Segmenter
-        // Kèm kênh SSE đọc file tiến độ mỗi 5 giây do Python ghi và bơm thẳng vào bộ làm mượt 60fps.
+        // Kèm kênh SSE xác thực bằng vé ngắn hạn (AD-4), mở sau khi bắn POST /analyze và tự xoay phiên khi auto-sync retry.
         const videoUrlToSend = clip.url || externalVideoUrl || undefined;
         let backendHttpError: string | null = null;
-        const clipProgressId = createAnalyzeProgressId();
         const clipRange = clipRanges[i] ?? { start: 0, end: 96, estimatedSec: 30 };
         const clipPrefix = clipsToAnalyze.length > 1 ? `[Video ${i + 1}/${clipsToAnalyze.length}] ` : "";
-        activeProgressStreamCloseRef.current?.();
-        const closeProgressStream = openAnalyzeProgressStream(clipProgressId, {
-          onProgress: (ev) => {
-            const mapped = mapClipServerProgressToOverall(
-              ev.percent,
-              clipRange,
-              ev.stageEnd,
-              ev.stage
-            );
-            reportServerProgress({
-              stage: ev.stage,
-              percent: mapped.percent,
-              stageEnd: mapped.stageEnd,
-              message: ev.message ? `${clipPrefix}${ev.message}` : undefined,
-            });
-          },
-        });
-        activeProgressStreamCloseRef.current = closeProgressStream;
+        let closeProgressStream: () => void = () => {};
+        const openClipProgressStream = (sessionProgressId: string) => {
+          closeProgressStream();
+          activeProgressStreamCloseRef.current?.();
+          const nextClose = openAnalyzeProgressStream(sessionProgressId, {
+            onProgress: (ev) => {
+              const mapped = mapClipServerProgressToOverall(
+                ev.percent,
+                clipRange,
+                ev.stageEnd,
+                ev.stage
+              );
+              reportServerProgress({
+                stage: ev.stage,
+                percent: mapped.percent,
+                stageEnd: mapped.stageEnd,
+                message: ev.message ? `${clipPrefix}${ev.message}` : undefined,
+              });
+            },
+          });
+          closeProgressStream = nextClose;
+          activeProgressStreamCloseRef.current = nextClose;
+        };
 
         try {
           const clipHash =
@@ -1462,7 +1466,8 @@ export default function Home() {
             hash: clipHash || undefined,
             force: shouldForce,
             url: videoUrlToSend,
-            progressId: clipProgressId,
+            createProgressId: createAnalyzeProgressId,
+            onProgressSession: openClipProgressStream,
             getLocalBlob: () => getVideoBlob(clip.fileName),
           });
           if (syncResult.syncedHash && syncResult.syncedHash !== currentVideoHash) {
