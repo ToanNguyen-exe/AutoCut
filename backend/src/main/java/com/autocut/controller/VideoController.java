@@ -120,6 +120,20 @@ public class VideoController {
     /** F02 — null trong test cũ, luôn có trong production. Xem {@link #setAccessService}. */
     private com.autocut.auth.AccessService accessService;
 
+    /** F08 — null trong test dựng tay; production luôn có qua {@link #setAuditService}. */
+    private com.autocut.audit.AuditService auditService;
+
+    /** Ghi nhật ký an toàn: thiếu bean (test dựng tay) thì bỏ qua, không NPE. */
+    private void audit(com.autocut.auth.AuthPrincipal principal,
+                       com.autocut.audit.AuditAction action,
+                       String targetType, Object targetId,
+                       java.util.Map<String, Object> metadata) {
+        if (auditService == null) {
+            return;
+        }
+        auditService.record(principal, action, targetType, targetId, metadata);
+    }
+
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ExecutorService exportExecutor = Executors.newFixedThreadPool(4);
     private final Map<String, Map<String, Object>> exportJobs = new ConcurrentHashMap<>();
@@ -200,6 +214,17 @@ public class VideoController {
     @Autowired
     public void setAccessService(com.autocut.auth.AccessService accessService) {
         this.accessService = accessService;
+    }
+
+    /**
+     * F08: ghi nhật ký cho các thao tác thay đổi dữ liệu.
+     *
+     * <p>Dùng setter chứ không thêm tham số constructor vì lớp này đã có 6
+     * constructor tiện cho test; thêm tham số sẽ phải sửa toàn bộ.
+     */
+    @Autowired
+    public void setAuditService(com.autocut.audit.AuditService auditService) {
+        this.auditService = auditService;
     }
 
 
@@ -1464,6 +1489,11 @@ public class VideoController {
 
             log.info("Đã lưu dự án của user '{}' tại: {}", safeUser, userDir.toAbsolutePath());
 
+            // F08: lưu dự án là thao tác biên tập — ghi ai đã lưu bài nào.
+            audit(principal, com.autocut.audit.AuditAction.PROJECT_SAVED, "LESSON", safeLesson,
+                    java.util.Map.of("video", String.valueOf(payload.getOrDefault("video", "")),
+                            "dbTopicsSaved", dbTopicsCount));
+
             Map<String, Object> respMap = new LinkedHashMap<>();
             respMap.put("status", "SAVED");
             respMap.put("user", safeUser);
@@ -1550,6 +1580,11 @@ public class VideoController {
         // Xoá là sửa nội dung — cần EDIT, không phải chỉ VIEW.
         accessService.require(principal, id, com.autocut.auth.Permission.EDIT);
         boolean deleted = segmentPersistenceService.deleteSegment(id, segmentId);
+        // F08: xoá phân đoạn là thao tác phá huỷ — phải truy được ai làm.
+        if (deleted) {
+            audit(principal, com.autocut.audit.AuditAction.SEGMENTS_SAVED, "VIDEO", id,
+                    java.util.Map.of("operation", "delete-segment", "segmentId", segmentId));
+        }
         SegmentsDTO updated = segmentPersistenceService.getSegmentsFromDatabase(id);
         return ResponseEntity.ok(Map.of(
             "deleted", deleted,
@@ -2062,6 +2097,11 @@ public class VideoController {
         try {
             // F02 FR-7: thư mục output/users/<khoá> lấy từ JWT, không từ body.
             CutJobResponse response = batchVideoCutService.submitCutJob(request, ownerFolderKey(principal));
+            // F08: cắt clip là thao tác tốn tài nguyên, phải có dấu vết ai khởi tạo.
+            audit(principal, com.autocut.audit.AuditAction.CUT_JOB_STARTED, "JOB", response.jobId(),
+                    java.util.Map.of(
+                            "lesson", String.valueOf(request.lesson()),
+                            "segments", request.segments() == null ? 0 : request.segments().size()));
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
