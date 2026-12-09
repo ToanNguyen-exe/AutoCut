@@ -15,11 +15,14 @@ import {
 } from "lucide-react";
 import { formatTime } from "@/lib/utils";
 import { uploadVideoFile, fetchBackendVideos, BackendVideoItem, API_BASE } from "@/lib/api";
+import { ChunkedUploader, validateVideoFile } from "@/lib/chunkedUpload";
 import { getLibraryVideos } from "@/lib/videoLibrary";
 import { saveVideoBlob } from "@/lib/videoStorage";
+import { resolveUploadedDuration } from "@/lib/uploadDuration";
 import { TranscriptData, SegmentsData, VideoLibraryItem } from "@/types";
 
 export interface NewVideoData {
+  videoId?: number;
   url: string;
   name: string;
   duration: number; // in seconds
@@ -96,10 +99,23 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
     return unit === "minutes" ? Math.round(num * 60) : Math.round(num);
   };
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [selectedVideoId, setSelectedVideoId] = useState<number | undefined>(undefined);
   const [error, setError] = useState<string | null>(null);
   const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [isUploadPaused, setIsUploadPaused] = useState<boolean>(false);
   const [uploadPercent, setUploadPercent] = useState<number>(0);
   const [uploadProgressMsg, setUploadProgressMsg] = useState<string>("");
+  const uploaderRef = React.useRef<ChunkedUploader | null>(null);
+
+  React.useEffect(() => {
+    if (!isUploading) return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [isUploading]);
   const [cloudVideos, setCloudVideos] = useState<BackendVideoItem[]>([]);
   const [localVideos, setLocalVideos] = useState<VideoLibraryItem[]>([]);
 
@@ -183,11 +199,11 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
     url: string;
     durationSeconds: number;
     durationText?: string;
-    sha256?: string;
+    videoId?: number;
   }) => {
     setUrlInput(sample.url);
     setTitleInput(sample.name);
-    setSelectedSha256(sample.sha256 || null);
+    setSelectedVideoId(sample.videoId);
     setDetectedDuration(sample.durationSeconds);
     if (sample.durationSeconds < 60) {
       setDurationUnit("seconds");
@@ -223,6 +239,12 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (file) {
+      const validationErr = validateVideoFile(file);
+      if (validationErr) {
+        setError(validationErr);
+        e.target.value = "";
+        return;
+      }
       setSelectedFile(file);
       setTitleInput(file.name.replace(/\.[^/.]+$/, ""));
       setError(null);
@@ -230,6 +252,7 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
 
       // Lưu file vào IndexedDB ngay để bảo toàn qua F5
       saveVideoBlob(file.name, file);
+      saveVideoBlob(file.name.replace(/\.[^/.]+$/, ""), file);
 
       const objectUrl = URL.createObjectURL(file);
       probeDuration(objectUrl, true);
@@ -242,16 +265,20 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
     // Đảm bảo tệp đã chọn được lưu bền vững vào IndexedDB trước khi giao diện chuyển sang Studio
     if (selectedFile) {
       await saveVideoBlob(selectedFile.name, selectedFile);
+      await saveVideoBlob(selectedFile.name.replace(/\.[^/.]+$/, ""), selectedFile);
     }
 
     // Tính thời lượng bằng giây (ưu tiên thời lượng đã tự nhận diện từ video thực tế, kể cả clip ngắn vài giây)
-    let finalDurationSeconds = 60;
+    // `detectedSecs` giữ đúng giá trị 0 khi CHƯA đo được, để phía dưới không lấy số 60 mặc định
+    // đè lên thời lượng thật do backend trả về (nguyên nhân thanh tua bị chặn ở 60 giây).
+    let detectedSecs = 0;
     if (detectedDuration && detectedDuration > 0) {
-      finalDurationSeconds = Number(detectedDuration.toFixed(1));
+      detectedSecs = Number(detectedDuration.toFixed(1));
     } else {
       const parsed = parseDuration(durationValue, durationUnit);
-      if (parsed > 0) finalDurationSeconds = parsed;
+      if (parsed > 0) detectedSecs = parsed;
     }
+    const finalDurationSeconds = detectedSecs > 0 ? detectedSecs : 60;
 
     const deliverVideo = (videoData: NewVideoData) => {
       if (isAppend && onAppendVideo) {
@@ -274,17 +301,15 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
         return;
       }
 
-      const matchedSample = SAMPLE_VIDEOS.find((s) => s.url === urlInput.trim());
-      const effectiveHash = selectedSha256 || matchedSample?.sha256;
-
       deliverVideo({
+        videoId: selectedVideoId,
         url: urlInput.trim(),
         name: titleInput.trim() || "Video bài giảng mới",
         duration: finalDurationSeconds,
         isExternalUrl: true,
         topicTitle: titleInput.trim() || "Chủ đề bài giảng mới",
         sectionName: "01_NoiDungChinh",
-        sha256: effectiveHash || undefined,
+        sha256: selectedSha256 || undefined,
       });
     } else {
       if (!selectedFile) {
@@ -293,36 +318,80 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
       }
 
       setIsUploading(true);
-      setUploadPercent(10);
-      setUploadProgressMsg("Đang tải video lên hệ thống...");
+      setIsUploadPaused(false);
+      setUploadPercent(0);
+      setUploadProgressMsg("Đang chuẩn bị tải thẳng lên Cloudflare R2...");
+
+      try {
+        const uploader = new ChunkedUploader({
+          file: selectedFile,
+          onPause: () => setIsUploadPaused(true),
+          onProgress: ({ loaded, total, percent, speedBps, etaSec, resumedFromPercent }) => {
+            setUploadPercent(percent);
+            const loadedMb = (loaded / (1024 * 1024)).toFixed(1);
+            const totalMb = (total / (1024 * 1024)).toFixed(1);
+            const speedMb = (speedBps / (1024 * 1024)).toFixed(1);
+            const prefix =
+              resumedFromPercent !== undefined && percent <= resumedFromPercent + 1
+                ? `Tiếp tục tải lên từ ${resumedFromPercent}% · `
+                : "";
+            setUploadProgressMsg(
+              `${prefix}Đã tải ${loadedMb}/${totalMb} MB · ${speedMb} MB/s · còn ~${etaSec}s`
+            );
+          },
+        });
+        uploaderRef.current = uploader;
+        const completeInfo = await uploader.start();
+        uploaderRef.current = null;
+        setUploadPercent(100);
+        deliverVideo({
+          videoId: completeInfo.videoId,
+          url: URL.createObjectURL(selectedFile),
+          name: selectedFile.name,
+          duration: finalDurationSeconds,
+          isExternalUrl: false,
+          topicTitle: titleInput.trim() || selectedFile.name.replace(/\.[^/.]+$/, ""),
+          sectionName: "01_NoiDungChinh",
+        });
+        return;
+      } catch (chunkErr) {
+        uploaderRef.current = null;
+        console.warn("R2 Multipart chưa sẵn sàng hoặc bị gián đoạn, thử fallback upload:", chunkErr);
+      }
 
       const upStartTime = Date.now();
       const upTimer = setInterval(() => {
         const sec = (Date.now() - upStartTime) / 1000;
         setUploadPercent(() => {
-          if (sec < 1.5) return Math.min(50, 10 + sec * 30);
-          if (sec < 4) return Math.min(85, 50 + (sec - 1.5) * 15);
-          return Math.min(95, 85 + (sec - 4) * 2);
+          if (sec < 3) return Math.min(30, 10 + sec * 7);
+          if (sec < 8) return Math.min(65, 30 + (sec - 3) * 7);
+          return Math.min(94, 65 + (sec - 8) * 3);
         });
-      }, 100);
+      }, 250);
 
       try {
+        setUploadProgressMsg("Đang tải video & AI đang bóc băng phân tích (Whisper + Gemini)...");
         const uploadRes = await uploadVideoFile(selectedFile);
         if (uploadRes.source === "api" && uploadRes.data?.cloud_url) {
           clearInterval(upTimer);
           setUploadPercent(100);
-          setUploadProgressMsg("Tải video lên thành công!");
-
-          // Kiểm tra xem transcript có lời thoại thật hay chỉ là bản ghi khởi tạo ban đầu
-          const hasRealTranscript = uploadRes.data.transcript &&
-            Array.isArray(uploadRes.data.transcript.sentences) &&
-            uploadRes.data.transcript.sentences.length > 1 &&
-            !uploadRes.data.transcript.sentences.some((s: { text?: string }) => s.text?.includes("Nội dung bóc băng của video"));
-
+          // Ưu tiên thời lượng đo thật: (1) đo tại máy bằng probeDuration,
+          // (2) backend trả `duration` từ ffprobe, (3) transcript thật, (4) 0 để
+          // VideoCanvasViewport tự cập nhật khi đọc được metadata. Không dùng 60 mặc định.
+          const cloudDur = resolveUploadedDuration(
+            detectedSecs,
+            uploadRes.data.duration,
+            uploadRes.data.transcript?.duration
+          );
+          const hasRealTranscript = Boolean(
+            uploadRes.data.transcript?.sentences &&
+            uploadRes.data.transcript.sentences.length > 0
+          );
           deliverVideo({
+            videoId: uploadRes.data.videoId ?? uploadRes.data.video_id ?? selectedVideoId,
             url: uploadRes.data.cloud_url,
             name: uploadRes.data.file_name || selectedFile.name,
-            duration: finalDurationSeconds,
+            duration: cloudDur,
             isExternalUrl: false,
             topicTitle: titleInput.trim() || selectedFile.name.replace(/\.[^/.]+$/, ""),
             sectionName: "01_NoiDungChinh",
@@ -339,6 +408,7 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
         clearInterval(upTimer);
         setUploadPercent(100);
         setIsUploading(false);
+        setIsUploadPaused(false);
       }
 
       // Fallback nếu backend offline hoặc gặp lỗi
@@ -503,7 +573,7 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
                               url: vUrl,
                               durationSeconds: dur,
                               durationText: formatTime(dur),
-                              sha256: cv.sha256Hash || undefined,
+                              videoId: cv.id,
                             });
                           }}
                           className={`w-full flex items-center justify-between p-2.5 rounded-xl border text-xs text-left transition group shadow-2xs ${
@@ -709,6 +779,37 @@ export const AddVideoModal: React.FC<AddVideoModalProps> = ({
                   style={{ width: `${Math.min(100, Math.max(5, uploadPercent))}%` }}
                 />
               </div>
+              {uploaderRef.current && (
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (isUploadPaused) {
+                        setIsUploadPaused(false);
+                        uploaderRef.current?.resume();
+                      } else {
+                        setIsUploadPaused(true);
+                        uploaderRef.current?.pause();
+                      }
+                    }}
+                    className="px-2 py-1 rounded bg-white hover:bg-indigo-50 text-indigo-700 border border-indigo-300 text-[11px] font-semibold cursor-pointer"
+                  >
+                    {isUploadPaused ? "Tiếp tục" : "Tạm dừng"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      uploaderRef.current?.cancel();
+                      uploaderRef.current = null;
+                      setIsUploading(false);
+                      setIsUploadPaused(false);
+                    }}
+                    className="px-2 py-1 rounded bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-300 text-[11px] font-semibold cursor-pointer"
+                  >
+                    Huỷ
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

@@ -2,6 +2,7 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import { User, SegmentsData } from "@/types";
+import { formatDisplayPercent } from "@/lib/analysisProgress";
 import { logoutUser } from "@/lib/auth";
 import { useRouter } from "next/navigation";
 import {
@@ -10,15 +11,21 @@ import {
   Save,
   RefreshCw,
   LogOut,
+  LogIn,
   User as UserIcon,
   KeyRound,
   ChevronDown,
   Sparkles,
   Loader2,
   Plus,
+  ShieldCheck,
+  PanelLeft,
+  FolderOpen,
 } from "lucide-react";
 import { AccountModal } from "@/components/AccountModal";
 import { ThemeColorPicker } from "@/components/ThemeColorPicker";
+import { FontSizePicker } from "@/components/FontSizePicker";
+import { isAdminUser } from "@/lib/admin";
 
 interface StudioHeaderProps {
   user: User | null;
@@ -30,6 +37,11 @@ interface StudioHeaderProps {
   isSaving?: boolean;
   isDemo?: boolean;
   themeColor?: string;
+  selectedExportCount?: number;
+  isSidebarVisible?: boolean;
+  isLibraryVisible?: boolean;
+  onToggleSidebar?: () => void;
+  onToggleLibrary?: () => void;
   onThemeColorChange?: (color: string, isDark: boolean) => void;
   onRefreshFromBackend?: () => void;
   onExport?: () => void;
@@ -49,6 +61,11 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   analysisProgress = 0,
   isSaving = false,
   themeColor,
+  selectedExportCount = 0,
+  isSidebarVisible = true,
+  isLibraryVisible = true,
+  onToggleSidebar,
+  onToggleLibrary,
   onThemeColorChange,
   onOpenAddVideo,
   onExport,
@@ -76,8 +93,8 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
 
-  const handleLogout = () => {
-    logoutUser();
+  const handleLogout = async () => {
+    await logoutUser();
     router.push("/login");
   };
 
@@ -91,9 +108,51 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
 
   return (
     <>
-      <header className="h-14 bg-white/75 dark:bg-black/60 backdrop-blur-md border-b border-slate-200/80 dark:border-white/10 flex items-center justify-between px-4 lg:px-6 select-none shrink-0 z-40 text-slate-800 dark:text-slate-100 shadow-[0_1px_2px_rgba(0,0,0,0.03)] relative transition-colors duration-200">
-        {/* Left: LOGO & Badge matching reference image */}
-        <div className="flex items-center gap-3">
+      <header className="min-h-14 py-1.5 bg-white/75 dark:bg-black/60 backdrop-blur-md border-b border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 px-4 lg:px-6 select-none shrink-0 z-40 text-slate-800 dark:text-slate-100 shadow-[0_1px_2px_rgba(0,0,0,0.03)] relative transition-colors duration-200">
+        {/* Left: Sidebar Toggles, LOGO & Badge */}
+        <div className="flex items-center gap-2.5 sm:gap-3">
+          {(onToggleSidebar || onToggleLibrary) && (
+            <div className="flex items-center gap-1 pr-2 border-r border-slate-200/80 dark:border-white/10">
+              {onToggleSidebar && (
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  aria-expanded={isSidebarVisible}
+                  aria-pressed={isSidebarVisible}
+                  title={isSidebarVisible ? "Ẩn thanh Sidebar trái" : "Hiện thanh Sidebar trái"}
+                  className={`p-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                    isSidebarVisible
+                      ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-700/60"
+                      : "bg-white/80 dark:bg-white/10 text-slate-600 dark:text-slate-300 border-slate-200/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/20"
+                  }`}
+                >
+                  <PanelLeft className="w-4 h-4" />
+                </button>
+              )}
+              {onToggleLibrary && (
+                <button
+                  type="button"
+                  onClick={onToggleLibrary}
+                  aria-expanded={isLibraryVisible}
+                  aria-pressed={isLibraryVisible}
+                  title={
+                    isLibraryVisible
+                      ? "Ẩn cột Thư viện video để mở rộng trình phát"
+                      : "Hiện cột Thư viện video"
+                  }
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                    isLibraryVisible
+                      ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-700/60"
+                      : "bg-white/80 dark:bg-white/10 text-slate-600 dark:text-slate-300 border-slate-200/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/20"
+                  }`}
+                >
+                  <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden md:inline">Thư viện</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-xs">
               <Scissors className="w-4 h-4" />
@@ -118,7 +177,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
         </div>
 
         {/* Right: Actions & User Account */}
-        <div className="flex items-center gap-2 sm:gap-2.5">
+        <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-2.5">
           {/* Nút Phân Tích AI / Chạy Lại AI */}
           {(onAnalyzeAI || onReAnalyzeAI) && (
             <button
@@ -138,12 +197,18 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
               {isAnalyzing ? (
                 <div className="flex items-center gap-1.5">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Đang phân tích AI: {Math.round(analysisProgress)}%</span>
+                  <span className="tabular-nums">
+                    Đang phân tích AI: {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%
+                  </span>
                   <div className="w-12 bg-indigo-200 rounded-full h-1.5 overflow-hidden ml-1">
                     <div
-                      className="bg-indigo-600 h-full rounded-full transition-all duration-300"
-                      style={{ width: `${Math.min(100, Math.max(5, analysisProgress))}%` }}
-                    />
+                      className="bg-indigo-600 w-full h-full rounded-full transition-transform duration-150 ease-linear will-change-transform relative overflow-hidden"
+                      style={{
+                        transform: `translateX(${Math.min(100, Math.max(3, analysisProgress)) - 100}%)`,
+                      }}
+                    >
+                      <div className="absolute inset-0 w-1/2 autocut-progress-shimmer pointer-events-none" />
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -207,7 +272,12 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           <button
             onClick={onRender}
             disabled={isRendering}
-            className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50"
+            title={
+              selectedExportCount > 0
+                ? `Chỉ cắt và xuất ${selectedExportCount} đoạn đang tích trên timeline`
+                : "Chọn các đoạn cần cắt & xuất video"
+            }
+            className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
           >
             {isRendering ? (
               <>
@@ -215,15 +285,47 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
                 <span>Rendering...</span>
               </>
             ) : (
-              <span>Export</span>
+              <span>
+                {selectedExportCount > 0 ? `Export (${selectedExportCount} đoạn)` : "Export"}
+              </span>
             )}
           </button>
+
+          {/* Ô chỉnh cỡ chữ mặc định 14px ngay bên cạnh nút Export */}
+          <FontSizePicker />
 
           {/* Ô Thay Đổi Màu Nền Trang Web (Hơn 16 màu sáng & tối + Tự chọn) */}
           <ThemeColorPicker
             currentColor={themeColor}
             onColorChange={onThemeColorChange}
           />
+
+          {/* Nút Quản trị dành riêng cho ADMIN */}
+          {isAdminUser(user) && (
+            <button
+              type="button"
+              onClick={() => router.push("/admin")}
+              title="Mở trang Quản trị hệ thống (Người dùng, Role & API Key AI)"
+              className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800 shadow-2xs transition cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span className="hidden md:inline">Quản trị</span>
+            </button>
+          )}
+
+          {/* Chưa đăng nhập: vẫn dùng Studio được, đây chỉ là lời mời nâng hạn mức */}
+          {!user && (
+            <div className="relative pl-2 border-l border-slate-200/80 dark:border-white/10">
+              <button
+                onClick={() => router.push("/login")}
+                title="Đăng nhập để có hạn mức cao hơn khi phân tích AI và xuất video"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 transition cursor-pointer shadow-sm"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Đăng nhập</span>
+              </button>
+            </div>
+          )}
 
           {/* User Account Dropdown with Avatar */}
           {user && (
@@ -270,6 +372,19 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
 
                   {/* Menu Options */}
                   <div className="space-y-0.5">
+                    {isAdminUser(user) && (
+                      <button
+                        onClick={() => {
+                          setShowDropdown(false);
+                          router.push("/admin");
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-indigo-700 dark:text-indigo-300 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/50 transition font-semibold"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>Quản trị Admin</span>
+                      </button>
+                    )}
+
                     <button
                       onClick={() => openAccountModal("profile")}
                       className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-slate-700 dark:text-slate-200 hover:text-indigo-700 dark:hover:text-indigo-400 hover:bg-slate-100/80 dark:hover:bg-white/10 transition font-medium"
@@ -306,10 +421,12 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
       {/* Account Management Modal */}
       {user && (
         <AccountModal
-          isOpen={accountModalOpen}
-          initialTab={accountModalTab}
+          isOpen={accountModalOpen || Boolean(user.mustChangePassword)}
+          initialTab={user.mustChangePassword ? "password" : accountModalTab}
           user={user}
-          onClose={() => setAccountModalOpen(false)}
+          onClose={() => {
+            if (!user.mustChangePassword) setAccountModalOpen(false);
+          }}
           onUserUpdate={(updatedUser) => {
             if (onUserUpdate) onUserUpdate(updatedUser);
           }}

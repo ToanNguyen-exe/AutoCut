@@ -7,69 +7,11 @@ import type { ReadableStream as WebReadableStream } from "stream/web";
 import { pipeline } from "stream/promises";
 import { Sentence, TranscriptData, Segment, SegmentsData } from "@/types";
 import { recalculateParts } from "@/lib/utils";
+import { resolveGroqApiKey } from "@/lib/groqEnv";
+import { findExistingTranscript } from "@/lib/videoFs";
+import { checkRateLimit, clientIpFor } from "@/lib/rateLimit";
 
 export const dynamic = "force-dynamic";
-
-function findExistingTranscript(projectRoot: string, videoName: string): TranscriptData | null {
-  const clean = videoName.replace(/^[0-9a-fA-F]{64}_/, "");
-  const stem = path.parse(clean).name.toLowerCase();
-  const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
-  const targetNorm = norm(stem);
-
-  const searchDirs = [
-    path.join(projectRoot, "transcripts"),
-    path.join(projectRoot, "backend", "transcripts"),
-    path.join(projectRoot, "cache"),
-  ];
-
-  for (const dir of searchDirs) {
-    if (!fs.existsSync(dir)) continue;
-    const files = fs.readdirSync(dir);
-
-    // 1. Khớp tên chính xác trước
-    for (const f of files) {
-      if (!f.endsWith(".json")) continue;
-      const fStem = f.replace(/_transcript\.json$/, "").replace(/\.json$/, "").toLowerCase();
-      const fNorm = norm(fStem);
-      if (fStem === stem || fNorm === targetNorm) {
-        try {
-          const content = JSON.parse(fs.readFileSync(path.join(dir, f), "utf-8"));
-          if (content && Array.isArray(content.sentences) && content.sentences.length > 0) {
-            const first = content.sentences[0]?.text || "";
-            if (first.includes("Nội dung bóc băng của video")) continue;
-            return content as TranscriptData;
-          }
-        } catch {}
-      }
-    }
-
-    // 2. Bí danh chuẩn cho video demo/bài giảng có sẵn
-    if (targetNorm.includes("bai08") || targetNorm.includes("epkieu") || targetNorm.includes("ytsave")) {
-      const match = files.find((f) => f.toLowerCase().includes("ep_kieu") || f.toLowerCase().includes("ep-kieu"));
-      if (match) {
-        try {
-          const content = JSON.parse(fs.readFileSync(path.join(dir, match), "utf-8"));
-          if (content && Array.isArray(content.sentences) && content.sentences.length > 0) {
-            return content as TranscriptData;
-          }
-        } catch {}
-      }
-    }
-    if (targetNorm.includes("bai07") || targetNorm.includes("bien")) {
-      const match = files.find((f) => f.toLowerCase().includes("bai07") || f.toLowerCase().includes("bien"));
-      if (match) {
-        try {
-          const content = JSON.parse(fs.readFileSync(path.join(dir, match), "utf-8"));
-          if (content && Array.isArray(content.sentences) && content.sentences.length > 0) {
-            return content as TranscriptData;
-          }
-        } catch {}
-      }
-    }
-  }
-
-  return null;
-}
 
 function generateSegmentsFromSentences(
   sentences: Sentence[],
@@ -323,12 +265,26 @@ async function processTranscription(
     }
   }
 
-  const apiKey = process.env.GROQ_API_KEY;
+  const apiKey = resolveGroqApiKey(process.env, projectRoot);
+  if (!apiKey || !apiKey.startsWith("gsk_")) {
+    if (tempAudioPath && fs.existsSync(tempAudioPath)) {
+      try {
+        fs.unlinkSync(tempAudioPath);
+      } catch (unlinkErr) {
+        console.warn("Không thể xóa tệp audio tạm:", unlinkErr);
+      }
+    }
+    throw new Error(
+      "Chưa cấu hình hoặc sai định dạng GROQ_API_KEY / WHISPER_API_KEY (bắt đầu bằng gsk_ trong .env hoặc frontend/.env.local)."
+    );
+  }
+
   let rawSegments: Array<{ id: number; start: number; end: number; text: string; no_speech_prob?: number }> = [];
   let totalDuration = 180.0;
+  let groqErrorDetail: string | null = null;
 
   // 3. Gọi Groq Whisper API nếu có âm thanh
-  if (apiKey && audioBuffer && audioBuffer.length > 0) {
+  if (audioBuffer && audioBuffer.length > 0) {
     const groqFormData = new FormData();
     const blob = new Blob([new Uint8Array(audioBuffer)], { type: "audio/mpeg" });
     groqFormData.append("file", blob, `${videoStem}.mp3`);
@@ -357,17 +313,23 @@ async function processTranscription(
         }
       } else {
         const errText = await groqRes.text();
+        groqErrorDetail = `Groq API trả về HTTP ${groqRes.status}: ${errText.slice(0, 200)}`;
         console.error(`Groq API returned ${groqRes.status}:`, errText);
       }
     } catch (err) {
+      groqErrorDetail = err instanceof Error ? err.message : String(err);
       console.error("Groq Whisper API fetch error:", err);
     } finally {
       if (tempAudioPath && fs.existsSync(tempAudioPath)) {
         try {
           fs.unlinkSync(tempAudioPath);
-        } catch {}
+        } catch (unlinkErr) {
+          console.warn("Không thể xóa tệp audio tạm:", unlinkErr);
+        }
       }
     }
+  } else {
+    groqErrorDetail = "Không tìm thấy luồng âm thanh hoặc tệp video vật lý để trích xuất audio.";
   }
 
   // 4. Trích xuất câu THỰC TẾ từ Groq và chuẩn hóa Timeline
@@ -391,7 +353,11 @@ async function processTranscription(
   }
 
   if (rawSentences.length === 0) {
-    throw new Error("Không thể bóc băng lời thoại từ âm thanh video. Vui lòng kiểm tra lại mic/audio nguồn!");
+    throw new Error(
+      groqErrorDetail
+        ? `Groq STT thất bại: ${groqErrorDetail}`
+        : "Không thể bóc băng lời thoại từ âm thanh video. Vui lòng kiểm tra lại mic/audio nguồn!"
+    );
   }
 
   const filledSentences: Sentence[] = rawSentences;
@@ -453,6 +419,28 @@ export async function GET(req: NextRequest) {
 
 export async function POST(req: NextRequest) {
   try {
+    // F06 — bóc băng bằng Whisper tốn tiền thật và chạy ffmpeg nặng, nên chặn
+    // trước cả bước đọc formData (formData của tệp lớn đã tốn đĩa và RAM).
+    const clientIp = clientIpFor(req);
+    const limit = checkRateLimit({ group: "groq", ip: clientIp });
+    if (!limit.allowed) {
+      return NextResponse.json(
+        {
+          error: {
+            code: "RATE_LIMITED",
+            message: `Bạn đã dùng hết lượt bóc băng trong giờ này. Thử lại sau ${Math.ceil(
+              limit.retryAfterSeconds / 60
+            )} phút.`,
+            details: { group: "groq", retryAfterSeconds: limit.retryAfterSeconds },
+          },
+        },
+        {
+          status: 429,
+          headers: { ...limit.headers, "Retry-After": String(limit.retryAfterSeconds) },
+        }
+      );
+    }
+
     const formData = await req.formData();
     const file = formData.get("file") as File | null;
     const rawVideoName = (formData.get("videoName") as string) || (file?.name ?? "video.mp4");

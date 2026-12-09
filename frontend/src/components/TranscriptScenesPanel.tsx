@@ -3,6 +3,7 @@
 import React, { useState } from "react";
 import { Segment, TranscriptData } from "@/types";
 import { formatTime, slugify, recalculateParts } from "@/lib/utils";
+import { formatDisplayPercent } from "@/lib/analysisProgress";
 import {
   Sparkles,
   Edit3,
@@ -58,11 +59,11 @@ const renderSceneGraphic = (
   if (isRawVideo || sectionLower.includes("videogoc") || topicLower.includes("video gốc")) {
     return (
       <div className="w-full h-full bg-gradient-to-br from-blue-100 via-slate-100 to-indigo-100 p-1.5 flex flex-col justify-between text-[8px] select-none overflow-hidden border border-blue-200">
-        <div className="flex items-center justify-between border-b border-blue-200 pb-0.5 mb-0.5">
-          <span className="text-[7px] text-blue-800 font-bold truncate max-w-[65px] font-sans">
+        <div className="flex items-center justify-between gap-1 border-b border-blue-200 pb-0.5 mb-0.5">
+          <span className="text-[7px] text-blue-800 font-bold truncate min-w-0 flex-1 font-sans">
             Video Gốc
           </span>
-          <Film className="w-2.5 h-2.5 text-blue-700" />
+          <Film className="w-2.5 h-2.5 text-blue-700 shrink-0" />
         </div>
         <div className="flex-1 flex flex-col items-center justify-center gap-1">
           <div className="w-6 h-6 rounded-full bg-blue-200/80 border border-blue-300 flex items-center justify-center text-blue-800">
@@ -108,11 +109,11 @@ const renderSceneGraphic = (
 
     return (
       <div className="w-full h-full bg-gradient-to-br from-slate-50 via-white to-indigo-50/40 p-1.5 flex flex-col justify-between text-[8px] select-none overflow-hidden border border-slate-200 group-hover:border-indigo-300 transition-colors">
-        <div className="flex items-center justify-between border-b border-slate-100 pb-0.5 mb-0.5">
-          <span className="text-[7px] text-slate-800 font-bold truncate max-w-[65px] font-sans">
+        <div className="flex items-center justify-between gap-1 border-b border-slate-100 pb-0.5 mb-0.5">
+          <span className="text-[7px] text-slate-800 font-bold truncate min-w-0 flex-1 font-sans">
             {badgeTitle}
           </span>
-          <Music className="w-2.5 h-2.5 text-indigo-600" />
+          <Music className="w-2.5 h-2.5 text-indigo-600 shrink-0" />
         </div>
         {/* Modern Studio Equalizer Waveform Graphic */}
         <div className="flex-1 flex items-end justify-center gap-1 px-1 py-1">
@@ -144,16 +145,16 @@ const renderSceneGraphic = (
     return (
       <div className="w-full h-full bg-slate-100 p-1.5 flex flex-col justify-between text-[8px] font-mono select-none overflow-hidden border border-slate-300">
         {/* Top mini IDE header */}
-        <div className="flex items-center justify-between border-b border-slate-200 pb-0.5 mb-0.5">
-          <div className="flex items-center gap-1">
+        <div className="flex items-center justify-between gap-1 border-b border-slate-200 pb-0.5 mb-0.5">
+          <div className="flex items-center gap-1 shrink-0">
             <span className="w-1.5 h-1.5 rounded-full bg-rose-400" />
             <span className="w-1.5 h-1.5 rounded-full bg-amber-400" />
             <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
           </div>
-          <span className="text-[7px] text-slate-600 font-sans truncate max-w-[45px]">
+          <span className="text-[7px] text-slate-600 font-sans truncate min-w-0 flex-1 text-right">
             {topicLower.includes("while") ? "while.js" : "for_loop.cpp"}
           </span>
-          <Code2 className="w-2.5 h-2.5 text-indigo-700" />
+          <Code2 className="w-2.5 h-2.5 text-indigo-700 shrink-0" />
         </div>
         {/* Code syntax lines */}
         <div className="space-y-0.5 text-[7px] leading-tight flex-1">
@@ -242,11 +243,11 @@ const renderSceneGraphic = (
   // 5. Mặc định: Slide bài giảng tổng quan / giới thiệu
   return (
     <div className="w-full h-full bg-gradient-to-br from-indigo-100/80 via-slate-100 to-blue-100/80 p-1.5 flex flex-col justify-between text-[8px] select-none overflow-hidden border border-slate-300">
-      <div className="flex items-center justify-between border-b border-slate-200 pb-0.5 mb-0.5">
-        <span className="text-[7px] text-indigo-900 font-bold truncate max-w-[65px] font-sans">
+      <div className="flex items-center justify-between gap-1 border-b border-slate-200 pb-0.5 mb-0.5">
+        <span className="text-[7px] text-indigo-900 font-bold truncate min-w-0 flex-1 font-sans">
           {seg.topic || "Bài giảng"}
         </span>
-        <Layout className="w-2.5 h-2.5 text-indigo-700" />
+        <Layout className="w-2.5 h-2.5 text-indigo-700 shrink-0" />
       </div>
       <div className="space-y-1 flex-1 flex flex-col justify-center">
         <div className="h-1.5 w-4/5 bg-indigo-300 rounded-full" />
@@ -356,9 +357,9 @@ export const TranscriptScenesPanel: React.FC<TranscriptScenesPanelProps> = ({
               Demo Mẫu
             </span>
           ) : isAnalyzing ? (
-            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200/80 animate-pulse flex items-center gap-1 shrink-0 font-mono">
+            <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-indigo-50 text-indigo-700 border border-indigo-200/80 animate-pulse flex items-center gap-1 shrink-0 font-mono tabular-nums">
               <RefreshCw className="w-2.5 h-2.5 animate-spin" />
-              Đang phân tích: {Math.round(analysisProgress)}%
+              Đang phân tích: {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%
             </span>
           ) : isRaw ? (
             <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-sky-50 text-sky-700 border border-sky-200/80 shrink-0">
@@ -376,10 +377,28 @@ export const TranscriptScenesPanel: React.FC<TranscriptScenesPanelProps> = ({
         {isAnalyzing ? (
           <button
             disabled
-            className="flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-100 text-indigo-800 border border-indigo-300 shrink-0 font-mono shadow-2xs"
+            className="flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-100 text-indigo-800 border border-indigo-300 shrink-0 font-mono tabular-nums shadow-2xs"
           >
             <RefreshCw className="w-3.5 h-3.5 animate-spin text-indigo-600" />
-            <span>AI: {Math.round(analysisProgress)}%</span>
+            <span>AI: {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%</span>
+          </button>
+        ) : isRaw && onAnalyzeAI ? (
+          <button
+            onClick={onAnalyzeAI}
+            className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition hover:scale-102 active:scale-98 shrink-0"
+            title="Khởi chạy Whisper & AI để phân tích video và phân đoạn"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-300" />
+            <span>Phân Tích AI</span>
+          </button>
+        ) : onAnalyzeAI ? (
+          <button
+            onClick={onAnalyzeAI}
+            className="flex items-center gap-1.5 text-xs font-semibold px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-indigo-700 border border-slate-200 transition shrink-0 shadow-2xs"
+            title="Chạy lại phân tích AI nếu nội dung chưa vừa ý"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Chạy lại AI</span>
           </button>
         ) : (onAnalyzeAI || onReAnalyzeAI) ? (
           <div className="flex items-center gap-1.5 shrink-0">
@@ -420,8 +439,12 @@ export const TranscriptScenesPanel: React.FC<TranscriptScenesPanelProps> = ({
         {/* Left Sub-strip: Numbered Scene Thumbnails */}
         <div className="w-28 sm:w-32 bg-slate-50 border-r border-slate-200/90 p-2 overflow-y-auto space-y-2.5 shrink-0 select-none">
           {/* Header hint */}
-          <div className="text-[10px] font-semibold text-slate-600 flex items-center justify-center gap-1 py-1 px-1 bg-white rounded-md border border-slate-200/80 text-center leading-tight shadow-2xs">
-            <span>{isAnalyzing ? `Đang xử lý ${Math.round(analysisProgress)}%` : "Kéo / Bấm phát"}</span>
+          <div className="text-[10px] font-semibold text-slate-600 flex items-center justify-center gap-1 py-1 px-1 bg-white rounded-md border border-slate-200/80 text-center leading-tight shadow-2xs tabular-nums">
+            <span>
+              {isAnalyzing
+                ? `Đang xử lý ${formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%`
+                : "Kéo / Bấm phát"}
+            </span>
           </div>
 
           {isAnalyzing ? (
@@ -543,8 +566,8 @@ export const TranscriptScenesPanel: React.FC<TranscriptScenesPanelProps> = ({
               <div className="relative">
                 <div className="w-20 h-20 rounded-full border-4 border-indigo-200 border-t-indigo-600 animate-spin" />
                 <div className="absolute inset-0 flex flex-col items-center justify-center">
-                  <span className="text-base font-black text-indigo-700 font-mono">
-                    {Math.round(analysisProgress)}%
+                  <span className="text-base font-black text-indigo-700 font-mono tabular-nums">
+                    {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%
                   </span>
                 </div>
               </div>
@@ -560,15 +583,21 @@ export const TranscriptScenesPanel: React.FC<TranscriptScenesPanelProps> = ({
 
               {/* Progress bar container */}
               <div className="w-full max-w-xs space-y-1">
-                <div className="flex justify-between text-[11px] font-bold text-slate-600 font-mono">
+                <div className="flex justify-between text-[11px] font-bold text-slate-600 font-mono tabular-nums">
                   <span>Tiến độ hoàn thành</span>
-                  <span className="text-indigo-700 font-black">{Math.round(analysisProgress)}%</span>
+                  <span className="text-indigo-700 font-black">
+                    {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%
+                  </span>
                 </div>
                 <div className="w-full bg-slate-200 rounded-full h-2.5 overflow-hidden border border-slate-300 shadow-inner">
                   <div
-                    className="bg-gradient-to-r from-indigo-500 via-indigo-600 to-violet-600 h-full rounded-full transition-all duration-300 ease-out shadow-xs"
-                    style={{ width: `${Math.min(100, Math.max(5, analysisProgress))}%` }}
-                  />
+                    className="bg-gradient-to-r from-indigo-500 via-indigo-600 to-violet-600 w-full h-full rounded-full transition-transform duration-150 ease-linear will-change-transform relative overflow-hidden shadow-xs"
+                    style={{
+                      transform: `translateX(${Math.min(100, Math.max(3, analysisProgress)) - 100}%)`,
+                    }}
+                  >
+                    <div className="absolute inset-0 w-1/2 autocut-progress-shimmer pointer-events-none" />
+                  </div>
                 </div>
               </div>
 

@@ -3,10 +3,6 @@ package com.autocut.video;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.stereotype.Component;
 
-import java.nio.file.Files;
-import java.nio.file.Path;
-import java.nio.file.Paths;
-
 /**
  * Cấu hình tham số cho phân hệ Video của SV1.
  * Tự động ánh xạ từ prefix "autocut.video" trong application.properties.
@@ -21,6 +17,24 @@ public class VideoProps {
     private int cutTimeoutSeconds = 300;
     private double paddingStart = 0.3; // Lùi 0.3s chống cụt âm đầu theo config.yaml
     private double paddingEnd = 0.5;   // Tiến 0.5s cho thở tự nhiên theo config.yaml
+
+    /**
+     * Bộ mã hoá dùng cho nhánh re-encode (cắt chính xác từng frame).
+     * auto = dùng GPU (NVENC) nếu ffmpeg hỗ trợ, ngược lại về libx264.
+     * nvenc / libx264 = ép buộc một lựa chọn.
+     */
+    private String encoder = "auto";
+    /** Preset NVENC: p1 (nhanh nhất) → p7 (chất lượng nhất). */
+    private String nvencPreset = "p4";
+    /** Chất lượng không đổi của NVENC (tương đương -crf của libx264, số nhỏ = nét hơn). */
+    private int nvencCq = 23;
+
+    /**
+     * Cho phép bước ghép clip tự động re-encode toàn bộ khi stream-copy thất bại.
+     * Mặc định false: video dài re-encode có thể tốn hàng chục phút tới hàng giờ,
+     * nên chỉ bật khi thật sự cần.
+     */
+    private boolean concatAllowReencode = false;
 
     public VideoProps() {}
 
@@ -42,13 +56,9 @@ public class VideoProps {
     }
 
     public String getFfprobePath() {
-        if ("ffprobe".equalsIgnoreCase(ffprobePath)) {
-            Path wingetFfprobe = Paths.get(System.getProperty("user.home"),
-                    "AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-9.0.2-full_build/bin/ffprobe.exe");
-            if (Files.exists(wingetFfprobe)) {
-                return wingetFfprobe.toAbsolutePath().toString();
-            }
-        }
+        // F14 AC-4: không còn đường dẫn tuyệt đối của riêng một máy.
+        // Trỏ tới "ffprobe" thì hệ điều hành tự tìm trong PATH; trong container
+        // giá trị này được đặt qua FFPROBE_PATH=/usr/bin/ffprobe.
         return ffprobePath;
     }
 
@@ -57,13 +67,6 @@ public class VideoProps {
     }
 
     public String getFfmpegPath() {
-        if ("ffmpeg".equalsIgnoreCase(ffmpegPath)) {
-            Path wingetFfmpeg = Paths.get(System.getProperty("user.home"),
-                    "AppData/Local/Microsoft/WinGet/Packages/Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe/ffmpeg-9.0.2-full_build/bin/ffmpeg.exe");
-            if (Files.exists(wingetFfmpeg)) {
-                return wingetFfmpeg.toAbsolutePath().toString();
-            }
-        }
         return ffmpegPath;
     }
 
@@ -101,5 +104,37 @@ public class VideoProps {
 
     public void setPaddingEnd(double paddingEnd) {
         this.paddingEnd = paddingEnd;
+    }
+
+    public String getEncoder() {
+        return encoder;
+    }
+
+    public void setEncoder(String encoder) {
+        this.encoder = encoder;
+    }
+
+    public String getNvencPreset() {
+        return nvencPreset;
+    }
+
+    public void setNvencPreset(String nvencPreset) {
+        this.nvencPreset = nvencPreset;
+    }
+
+    public int getNvencCq() {
+        return nvencCq;
+    }
+
+    public void setNvencCq(int nvencCq) {
+        this.nvencCq = nvencCq;
+    }
+
+    public boolean isConcatAllowReencode() {
+        return concatAllowReencode;
+    }
+
+    public void setConcatAllowReencode(boolean concatAllowReencode) {
+        this.concatAllowReencode = concatAllowReencode;
     }
 }

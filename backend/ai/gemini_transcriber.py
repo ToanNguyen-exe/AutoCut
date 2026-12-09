@@ -18,7 +18,7 @@ from google.genai import types
 
 from .models import Sentence, TranscriptOutput
 from .prompt_builder import extract_terms_from_outline
-from .config_loader import default_ai_config, log_ai_api_error
+from .config_loader import atomic_write_text, default_ai_config, log_ai_api_error
 from .post_processor import post_process_sentence, merge_fragmented_segments, sanitize_transcript_stem
 from .whisper_service import compute_file_sha256
 
@@ -103,17 +103,31 @@ class GeminiTranscriber:
         cache_dir: Optional[str] = None
     ):
         self.api_key = api_key or default_ai_config.gemini_api_key
-        if not self.api_key:
-            logger.error("[GEMINI-API_KEY_ERROR] Thieu GEMINI_API_KEY trong .env")
-            raise ValueError("Không tìm thấy GEMINI_API_KEY trong .env hoặc cấu hình!")
         self.model_name = model_name or getattr(default_ai_config, "gemini_model", "gemini-3.5-flash")
         self.cache_dir = cache_dir or default_ai_config.cache_dir
-        # Lưu ý quan trọng: Trong SDK google-genai, HttpOptions.timeout được tính bằng MILI-GIÂY (ms)!
-        # Đặt timeout 600_000 ms (tương đương 600 giây = 10 phút).
-        self.client = genai.Client(
-            api_key=self.api_key,
-            http_options={"timeout": 600000.0}
-        )
+        # Client được dựng muộn (xem thuộc tính client bên dưới).
+        #
+        # Vì sao: constructor cũ vừa đòi API key vừa mở client ngay, nên không
+        # thể dùng đối tượng này cho một lần đọc cache — dù nhánh cache hit
+        # không hề gọi mạng. Hệ quả là test kiểm tra cache SHA-256 (một hàm
+        # thuần, không liên quan Google) lại đỏ trên CI vì thiếu GEMINI_API_KEY.
+        # Dựng muộn giữ nguyên hành vi thật: có gọi API thì vẫn bắt buộc có key.
+        self._client = None
+
+    @property
+    def client(self):
+        """Client Gemini, chỉ dựng khi thực sự cần gọi API."""
+        if self._client is None:
+            if not self.api_key:
+                logger.error("[GEMINI-API_KEY_ERROR] Thieu GEMINI_API_KEY trong .env")
+                raise ValueError("Không tìm thấy GEMINI_API_KEY trong .env hoặc cấu hình!")
+            # Lưu ý quan trọng: Trong SDK google-genai, HttpOptions.timeout được tính bằng MILI-GIÂY (ms)!
+            # Đặt timeout 600_000 ms (tương đương 600 giây = 10 phút).
+            self._client = genai.Client(
+                api_key=self.api_key,
+                http_options={"timeout": 600000.0}
+            )
+        return self._client
 
     def get_cache_path(self, file_hash: str) -> Path:
         """Đường dẫn tệp cache theo mã hash SHA-256."""
@@ -264,9 +278,7 @@ LƯU Ý QUAN TRỌNG:
             )
 
             # Lưu vào cache file (P04)
-            cache_file.parent.mkdir(parents=True, exist_ok=True)
-            with open(cache_file, "w", encoding="utf-8") as f:
-                f.write(transcript_output.model_dump_json(indent=2, exclude_none=True))
+            atomic_write_text(cache_file, transcript_output.model_dump_json(indent=2, exclude_none=True))
             logger.info(f"Da luu transcript vao cache: {cache_file}")
 
             # Lưu vào file đầu ra chỉ định nếu có
@@ -275,9 +287,7 @@ LƯU Ý QUAN TRỌNG:
                 if out_p.parent.name == "transcripts":
                     clean_stem = sanitize_transcript_stem(out_p.name.replace("_transcript.json", "").replace(".json", ""))
                     out_p = out_p.parent / f"{clean_stem}_transcript.json"
-                out_p.parent.mkdir(parents=True, exist_ok=True)
-                with open(out_p, "w", encoding="utf-8") as f:
-                    f.write(transcript_output.model_dump_json(indent=2, exclude_none=True))
+                atomic_write_text(out_p, transcript_output.model_dump_json(indent=2, exclude_none=True))
                 logger.info(f"Đã xuất tệp transcript: {out_p}")
 
             return transcript_output

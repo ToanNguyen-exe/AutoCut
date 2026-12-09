@@ -1,14 +1,13 @@
-import { SegmentsData, Segment, TranscriptData } from "@/types";
+import type { SegmentsData, Segment, TranscriptData } from "@/types";
+import { API_BASE, apiFetch, getAccessToken, requestAuthTicket } from "./http.ts";
 
-const rawBase = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8080/api/video";
-export const API_BASE = rawBase.endsWith("/api/video")
-  ? rawBase
-  : `${rawBase.replace(/\/+$/, "")}/api/video`;
+export { API_BASE };
 
 export interface ApiResponse<T> {
   data?: T;
   error?: string;
   source: "api" | "fallback";
+  status?: number;
 }
 
 // Dữ liệu fallback nếu backend chưa khởi động
@@ -112,7 +111,7 @@ export const FALLBACK_SEGMENTS: SegmentsData = {
  */
 export async function fetchMockSegments(): Promise<ApiResponse<SegmentsData>> {
   try {
-    const res = await fetch(`${API_BASE}/mock-segments`, {
+    const res = await apiFetch(`${API_BASE}/mock-segments`, {
       method: "GET",
       headers: { "Content-Type": "application/json" },
       cache: "no-store",
@@ -133,7 +132,7 @@ export async function fetchMockSegments(): Promise<ApiResponse<SegmentsData>> {
  */
 export async function fetchMockTranscript(): Promise<ApiResponse<TranscriptData>> {
   try {
-    const res = await fetch(`${API_BASE}/mock-transcript`, {
+    const res = await apiFetch(`${API_BASE}/mock-transcript`, {
       method: "GET",
       headers: { "Content-Type": "application/json" },
       cache: "no-store",
@@ -161,7 +160,7 @@ export interface CacheResponse {
  */
 export async function checkCache(hash: string): Promise<ApiResponse<CacheResponse>> {
   try {
-    const res = await fetch(`${API_BASE}/cache/${encodeURIComponent(hash)}`, {
+    const res = await apiFetch(`${API_BASE}/cache/${encodeURIComponent(hash)}`, {
       method: "GET",
       headers: { "Content-Type": "application/json" },
       cache: "no-store",
@@ -185,7 +184,7 @@ export async function checkCache(hash: string): Promise<ApiResponse<CacheRespons
  */
 export async function fetchConfig(): Promise<ApiResponse<Record<string, unknown>>> {
   try {
-    const res = await fetch(`${API_BASE}/config`, {
+    const res = await apiFetch(`${API_BASE}/config`, {
       method: "GET",
       headers: { "Content-Type": "application/json" },
       cache: "no-store",
@@ -198,6 +197,44 @@ export async function fetchConfig(): Promise<ApiResponse<Record<string, unknown>
   } catch (err) {
     return {
       error: err instanceof Error ? err.message : "Backend chưa chạy",
+      source: "fallback",
+    };
+  }
+}
+
+export interface VideoPeaksResponse {
+  lesson?: string;
+  sampleRate?: number;
+  peaksPerSecond?: number;
+  duration?: number;
+  peaks: number[];
+}
+
+/**
+ * Lấy dữ liệu sóng âm thật (peaks.json) từ Backend (GET /api/video/peaks)
+ */
+export async function fetchVideoPeaks(
+  lesson: string,
+  user = "admin",
+  videoName?: string
+): Promise<ApiResponse<VideoPeaksResponse>> {
+  try {
+    const params = new URLSearchParams({ lesson, user });
+    if (videoName && videoName.trim()) {
+      params.set("video", videoName.trim());
+    }
+    const res = await apiFetch(`${API_BASE}/peaks?${params.toString()}`, {
+      method: "GET",
+      cache: "no-store",
+    });
+    if (!res.ok) {
+      throw new Error(`HTTP error ${res.status}: ${res.statusText}`);
+    }
+    const data: VideoPeaksResponse = await res.json();
+    return { data, source: "api" };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Không thể tải dữ liệu sóng âm",
       source: "fallback",
     };
   }
@@ -222,49 +259,259 @@ export interface RenderResponse {
   engine?: string;
 }
 
+export function normalizeClipPath(filePath: string, lesson?: string): string {
+  if (!filePath) return "";
+  // Chuẩn hóa đường dẫn: đổi tất cả \ thành /
+  let clean = filePath.replace(/\\/g, "/");
+
+  // Nếu là đường dẫn tuyệt đối chứa output/, chỉ lấy phần sau output/
+  const outputIdx = clean.toLowerCase().indexOf("/output/");
+  if (outputIdx !== -1) {
+    clean = clean.substring(outputIdx + "/output/".length);
+  } else if (clean.toLowerCase().startsWith("output/")) {
+    clean = clean.substring("output/".length);
+  } else if (lesson && !clean.includes("/") && !clean.startsWith(lesson)) {
+    // Nếu chỉ có tên file đơn thuần (e.g. 01_intro.mp4), ghép thêm lesson
+    clean = `${lesson}/${clean}`;
+  }
+
+  return clean;
+}
+
 /**
  * Lấy URL tải về 1 clip MP4 cụ thể từ Backend
  */
-export function getDownloadClipUrl(filePath: string): string {
-  return `${API_BASE}/download-clip?path=${encodeURIComponent(filePath)}`;
+export function getDownloadClipUrl(filePath: string, lesson?: string, ticket?: string): string {
+  const clean = normalizeClipPath(filePath, lesson);
+  if (!clean) return "";
+  const ticketParam = ticket ? `&ticket=${encodeURIComponent(ticket)}` : "";
+  return `${API_BASE}/download-clip?path=${encodeURIComponent(clean)}${ticketParam}`;
 }
 
 /**
  * Lấy URL tải về toàn bộ các clip đã cắt dưới dạng file nén ZIP
  */
-export function getDownloadZipUrl(lesson: string, user?: string): string {
+export function getDownloadZipUrl(lesson: string, user?: string, ticket?: string): string {
+  const cleanLesson = (lesson || "clips").trim();
   const userParam = user ? `&user=${encodeURIComponent(user)}` : "";
-  return `${API_BASE}/download-zip?lesson=${encodeURIComponent(lesson)}${userParam}`;
+  const ticketParam = ticket ? `&ticket=${encodeURIComponent(ticket)}` : "";
+  return `${API_BASE}/download-zip?lesson=${encodeURIComponent(cleanLesson)}${userParam}${ticketParam}`;
+}
+
+export function buildVideoSegmentsUrl(videoId: number | string): string {
+  return `${API_BASE}/${videoId}/segments`;
+}
+
+export async function resolveProtectedDownloadClipUrl(
+  filePath: string,
+  lesson?: string
+): Promise<string> {
+  const clean = normalizeClipPath(filePath, lesson);
+  if (!clean) return "";
+  const ticket = await requestAuthTicket("DOWNLOAD", clean);
+  return getDownloadClipUrl(filePath, lesson, ticket || undefined);
+}
+
+/**
+ * URL xem trước clip ngay trong trình duyệt (Content-Disposition: inline) — dùng cho
+ * kết quả gộp clip: người dùng xem được độ dài/nội dung trước, tải về chỉ khi họ muốn.
+ */
+export function getPreviewClipUrl(filePath: string, lesson?: string, ticket?: string): string {
+  const clean = normalizeClipPath(filePath, lesson);
+  if (!clean) return "";
+  const ticketParam = ticket ? `&ticket=${encodeURIComponent(ticket)}` : "";
+  return `${API_BASE}/download-clip?path=${encodeURIComponent(clean)}&inline=1${ticketParam}`;
+}
+
+/**
+ * Dọn thư mục clip đã xuất sau khi người dùng đóng bảng kết quả.
+ * Clip chỉ cần tồn tại trong lúc xem trước/tải về — không để rác tích tụ trong `output/`.
+ * Không ném lỗi: dọn dẹp thất bại không được làm hỏng trải nghiệm đóng bảng.
+ */
+export async function deleteExportDirectory(dirPath: string): Promise<boolean> {
+  if (!dirPath || !dirPath.trim()) return false;
+  try {
+    const res = await apiFetch(`${API_BASE}/export-dir?path=${encodeURIComponent(dirPath.trim())}`, {
+      method: "DELETE",
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function resolveProtectedPreviewClipUrl(
+  filePath: string,
+  lesson?: string
+): Promise<string> {
+  const clean = normalizeClipPath(filePath, lesson);
+  if (!clean) return "";
+  const ticket = await requestAuthTicket("DOWNLOAD", clean);
+  return getPreviewClipUrl(filePath, lesson, ticket || undefined);
+}
+
+export async function resolveProtectedDownloadZipUrl(
+  lesson: string,
+  user?: string
+): Promise<string> {
+  const cleanLesson = (lesson || "clips").trim();
+  const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
+  return getDownloadZipUrl(cleanLesson, user, ticket || undefined);
+}
+
+export function getDownloadSelectedZipUrl(
+  lesson: string,
+  paths: string[],
+  user?: string,
+  ticket?: string
+): string {
+  const cleanLesson = (lesson || "clips").trim();
+  const baseUrl = getDownloadZipUrl(cleanLesson, user, ticket);
+  const pathParams = (paths || [])
+    .map((p) => normalizeClipPath(p, cleanLesson))
+    .filter(Boolean)
+    .map((cleanPath) => `&paths=${encodeURIComponent(cleanPath)}`)
+    .join("");
+  return `${baseUrl}${pathParams}`;
+}
+
+export async function resolveProtectedDownloadSelectedZipUrl(
+  lesson: string,
+  paths: string[],
+  user?: string
+): Promise<string> {
+  const cleanLesson = (lesson || "clips").trim();
+  const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
+  return getDownloadSelectedZipUrl(cleanLesson, paths, user, ticket || undefined);
+}
+
+export async function resolveProtectedStreamUrl(
+  url: string,
+  forceRefresh = false
+): Promise<string> {
+  if (!url || !url.includes("/api/video/stream/")) {
+    return url;
+  }
+  if (!forceRefresh && url.includes("ticket=")) {
+    return url;
+  }
+  const match = url.match(/\/api\/video\/stream\/([a-fA-F0-9]{64})/);
+  if (!match) return url;
+  const hash = match[1];
+  const ticket = await requestAuthTicket("STREAM", hash);
+  if (!ticket) return url;
+
+  const baseUrl = url
+    .replace(/([?&])ticket=[^&]*&?/g, "$1")
+    .replace(/[?&]$/, "");
+  const sep = baseUrl.includes("?") ? "&" : "?";
+  return `${baseUrl}${sep}ticket=${encodeURIComponent(ticket)}`;
+}
+
+/**
+ * Kích hoạt tải tệp trực tiếp an toàn trên trình duyệt chuẩn HTML5 (tránh bị popup blocker chặn)
+ */
+export function triggerBrowserDownload(url: string, filename?: string): void {
+  if (typeof window === "undefined" || !url) return;
+  const link = document.createElement("a");
+  link.href = url;
+  if (filename) {
+    link.download = filename;
+  }
+  link.target = "_blank";
+  link.rel = "noopener noreferrer";
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => {
+    if (document.body.contains(link)) {
+      document.body.removeChild(link);
+    }
+  }, 300);
 }
 
 /**
  * Gửi kế hoạch phân đoạn đã duyệt lên Backend để thực hiện cắt video (POST /api/video/render - B10)
  */
+export type RenderSegmentsRequest = SegmentsData & {
+  videoHash?: string;
+  videoUrl?: string;
+  user?: string;
+  autoConcat?: boolean;
+  segments: Array<Segment & { videoName?: string; videoUrl?: string; videoHash?: string }>;
+};
+
+const EXPORT_POLL_INTERVAL_MS = 1500;
+
+async function resolveAsyncExportResult<T>(initialJson: unknown): Promise<T> {
+  const payload = initialJson as { status?: string; jobId?: string } | null;
+  if (!payload || payload.status !== "PROCESSING" || !payload.jobId) {
+    return initialJson as T;
+  }
+
+  const jobId = payload.jobId;
+  while (true) {
+    await new Promise((resolve) => setTimeout(resolve, EXPORT_POLL_INTERVAL_MS));
+    const statusRes = await apiFetch(`${API_BASE}/export-status/${encodeURIComponent(jobId)}`, {
+      method: "GET",
+    });
+    if (!statusRes.ok) {
+      throw new Error(`Lỗi kiểm tra tiến trình export (HTTP ${statusRes.status})`);
+    }
+    const statusJson = (await statusRes.json()) as {
+      status?: string;
+      result?: T;
+      error?: string;
+    };
+    if (statusJson.status === "COMPLETED") {
+      return (statusJson.result ?? {}) as T;
+    }
+    if (statusJson.status === "ERROR") {
+      throw new Error(statusJson.error || "Export video thất bại");
+    }
+  }
+}
+
 export async function submitRenderSegments(
-  segmentsData: SegmentsData
+  segmentsData: RenderSegmentsRequest
 ): Promise<RenderResponse> {
   try {
-    const res = await fetch(`${API_BASE}/render`, {
+    const res = await apiFetch(`${API_BASE}/render`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(segmentsData),
+      body: JSON.stringify({ ...segmentsData, async: true }),
     });
 
     if (!res.ok) {
       let errorMsg = `HTTP ${res.status}: ${res.statusText}`;
-      try {
-        const errJson = (await res.json()) as { error?: string };
-        if (errJson && typeof errJson.error === "string") {
-          errorMsg = errJson.error;
+      const rawText = await res.text().catch(() => "");
+      if (rawText) {
+        try {
+          const errJson = JSON.parse(rawText) as {
+            error?: string | { message?: string };
+            message?: string;
+          };
+          if (typeof errJson.error === "string" && errJson.error.trim()) {
+            errorMsg = errJson.error;
+          } else if (
+            errJson.error &&
+            typeof errJson.error === "object" &&
+            typeof errJson.error.message === "string"
+          ) {
+            errorMsg = errJson.error.message;
+          } else if (typeof errJson.message === "string" && errJson.message.trim()) {
+            errorMsg = errJson.message;
+          } else {
+            errorMsg = rawText;
+          }
+        } catch {
+          errorMsg = rawText;
         }
-      } catch {
-        const errText = await res.text().catch(() => "");
-        if (errText) errorMsg = errText;
       }
       throw new Error(errorMsg);
     }
 
-    const json = (await res.json()) as {
+    const rawJson = await res.json();
+    const json = await resolveAsyncExportResult<{
       status?: string;
       message?: string;
       savedPlan?: string;
@@ -273,7 +520,7 @@ export async function submitRenderSegments(
       outputDirectory?: string;
       lesson?: string;
       engine?: string;
-    };
+    }>(rawJson);
 
     return {
       success: true,
@@ -296,10 +543,13 @@ export async function submitRenderSegments(
 
 export interface UploadVideoResponse {
   status: string;
+  videoId?: number;
+  video_id?: number;
   file_name: string;
   file_size: number;
   sha256: string;
   cloud_url: string;
+  duration?: number;
   transcript_file?: string;
   transcript?: TranscriptData;
   segmentsData?: SegmentsData;
@@ -318,7 +568,7 @@ export async function uploadVideoFile(
     const formData = new FormData();
     formData.append("file", file);
 
-    const res = await fetch(`${API_BASE}/upload-sample`, {
+    const res = await apiFetch(`${API_BASE}/upload-sample`, {
       method: "POST",
       body: formData,
     });
@@ -365,7 +615,7 @@ export interface BackendVideoItem {
  */
 export async function fetchBackendVideos(): Promise<ApiResponse<BackendVideoItem[]>> {
   try {
-    const res = await fetch(`${API_BASE}/list`, {
+    const res = await apiFetch(`${API_BASE}/list`, {
       method: "GET",
       headers: { "Content-Type": "application/json" },
       cache: "no-store",
@@ -402,12 +652,37 @@ export async function analyzeVideoBackend(payload: {
   duration: number;
   force?: boolean;
   url?: string;
+  progressId?: string;
 }): Promise<ApiResponse<AnalyzeResponse>> {
   try {
-    const res = await fetch(`${API_BASE}/analyze`, {
+    const requestBody: {
+      videoName: string;
+      lesson: string;
+      duration: number;
+      force: boolean;
+      hash?: string;
+      url?: string;
+      progressId?: string;
+    } = {
+      videoName: payload.videoName,
+      lesson: payload.lesson,
+      duration: payload.duration,
+      force: payload.force === true,
+    };
+    if (payload.hash) {
+      requestBody.hash = payload.hash;
+    }
+    if (payload.url) {
+      requestBody.url = payload.url;
+    }
+    if (payload.progressId) {
+      requestBody.progressId = payload.progressId;
+    }
+
+    const res = await apiFetch(`${API_BASE}/analyze`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(requestBody),
     });
 
     if (!res.ok) {
@@ -421,11 +696,15 @@ export async function analyzeVideoBackend(payload: {
         const errText = await res.text().catch(() => "");
         if (errText) errorMsg = errText;
       }
-      throw new Error(errorMsg);
+      return {
+        error: errorMsg,
+        source: "fallback",
+        status: res.status,
+      };
     }
 
     const data: AnalyzeResponse = await res.json();
-    return { data, source: "api" };
+    return { data, source: "api", status: res.status };
   } catch (err) {
     return {
       error: err instanceof Error ? err.message : "Lỗi khi gọi AI phân tích trên backend",
@@ -434,7 +713,324 @@ export async function analyzeVideoBackend(payload: {
   }
 }
 
+export interface AnalyzeWithAutoSyncOptions {
+  videoName: string;
+  lesson: string;
+  duration: number;
+  hash?: string;
+  force?: boolean;
+  url?: string;
+  progressId?: string;
+  createProgressId?: () => string;
+  onProgressSession?: (progressId: string) => void;
+  getLocalBlob?: () => Promise<Blob | null>;
+  analyzeFn?: typeof analyzeVideoBackend;
+  uploadFn?: typeof uploadVideoFile;
+}
+
+export interface AnalyzeWithAutoSyncResult {
+  response: ApiResponse<AnalyzeResponse>;
+  syncedHash?: string;
+  syncedUrl?: string;
+}
+
+function isMissingBackendMediaError(res: ApiResponse<AnalyzeResponse>): boolean {
+  if (res.source === "api") return false;
+  const err = (res.error || "").toLowerCase();
+  return (
+    res.status === 502 ||
+    err.includes("empty_transcript") ||
+    err.includes("uploads/")
+  );
+}
+
+/**
+ * Gọi /api/video/analyze; nếu Backend thiếu tệp vật lý trong uploads/ nhưng trình duyệt
+ * còn giữ video trong IndexedDB, tự động đồng bộ qua /api/video/upload-sample rồi thử lại 1 lần
+ * (kèm xoay sang `progressId` mới và kích hoạt lại kênh SSE cho lượt thử lại).
+ */
+export async function analyzeVideoWithAutoSync(
+  options: AnalyzeWithAutoSyncOptions
+): Promise<AnalyzeWithAutoSyncResult> {
+  const analyzeFn = options.analyzeFn ?? analyzeVideoBackend;
+  const uploadFn = options.uploadFn ?? uploadVideoFile;
+  const serverUrl =
+    options.url && !options.url.startsWith("blob:") ? options.url : undefined;
+
+  const firstProgressId = options.progressId ?? options.createProgressId?.();
+  const firstPromise = analyzeFn({
+    videoName: options.videoName,
+    lesson: options.lesson,
+    duration: options.duration,
+    hash: options.hash,
+    force: options.force,
+    url: serverUrl,
+    progressId: firstProgressId,
+  });
+  if (firstProgressId) {
+    options.onProgressSession?.(firstProgressId);
+  }
+  const firstRes = await firstPromise;
+
+  if (
+    firstRes.source === "api" &&
+    firstRes.data?.status === "SUCCESS" &&
+    (firstRes.data.segmentsData?.segments?.length ?? 0) > 0
+  ) {
+    return {
+      response: firstRes,
+      syncedHash: options.hash,
+      syncedUrl: options.url,
+    };
+  }
+
+  if (isMissingBackendMediaError(firstRes) && options.getLocalBlob) {
+    const localBlob = await options.getLocalBlob().catch(() => null);
+    if (localBlob && localBlob.size > 0) {
+      const uploadTarget =
+        typeof File !== "undefined" && localBlob instanceof File
+          ? localBlob
+          : new File([localBlob], options.videoName, {
+              type: localBlob.type || "video/mp4",
+            });
+      const uploadRes = await uploadFn(uploadTarget);
+      if (uploadRes.source === "api" && uploadRes.data?.sha256) {
+        const syncedHash = uploadRes.data.sha256;
+        const syncedUrl = uploadRes.data.cloud_url || serverUrl;
+        const retryProgressId = options.createProgressId
+          ? options.createProgressId()
+          : options.progressId;
+        const retryPromise = analyzeFn({
+          videoName: options.videoName,
+          lesson: options.lesson,
+          duration: options.duration,
+          hash: syncedHash,
+          force: options.force,
+          url: syncedUrl,
+          progressId: retryProgressId,
+        });
+        if (retryProgressId) {
+          options.onProgressSession?.(retryProgressId);
+        }
+        const retryRes = await retryPromise;
+        return {
+          response: retryRes,
+          syncedHash,
+          syncedUrl,
+        };
+      }
+    }
+  }
+
+  return {
+    response: firstRes,
+    syncedHash: options.hash,
+    syncedUrl: options.url,
+  };
+}
+
+export interface AnalyzeProgressStreamEvent {
+  status: string;
+  stage: string;
+  percent: number;
+  stageEnd?: number;
+  message?: string;
+  updatedAt?: number;
+}
+
+export interface AnalyzeProgressStreamHandlers {
+  onProgress: (event: AnalyzeProgressStreamEvent) => void;
+  onDone?: (event: AnalyzeProgressStreamEvent) => void;
+  onError?: (event: AnalyzeProgressStreamEvent) => void;
+}
+
+interface EventSourceLike {
+  addEventListener(type: string, listener: (ev: { data?: string }) => void): void;
+  close(): void;
+}
+
+export interface OpenAnalyzeProgressStreamOptions {
+  EventSourceCtor?: new (url: string) => EventSourceLike;
+  requestTicket?: (purpose: "SSE", resourceId: string) => Promise<string | null>;
+  hasAccessToken?: () => boolean;
+  initialDelayMs?: number;
+  reconnectDelaysMs?: number[];
+}
+
+const DEFAULT_SSE_RECONNECT_DELAYS_MS = [250, 750, 1500, 3000, 5000];
+
+/**
+ * Mở kênh SSE tới `GET /api/video/analyze-progress/{progressId}/stream` để nhận
+ * tiến độ thật mà Python ghi ra tệp mỗi 5 giây và đẩy vào bộ làm mượt 60fps.
+ *
+ * - Người dùng đã đăng nhập: xin vé ngắn hạn dùng 1 lần (`purpose="SSE"`, AD-4) trước mỗi lần mở.
+ * - Khi lỗi mạng/404 sớm/proxy ngắt: đóng ngay `EventSource` cũ (tránh lặp vô hạn vé đã dùng)
+ *   và thử nối lại có giới hạn kèm vé mới (F10 FR-7).
+ * - Trả về hàm `close()` idempotent dọn sạch cả `EventSource` lẫn timer chờ reconnect.
+ */
+export function openAnalyzeProgressStream(
+  progressId: string,
+  handlers: AnalyzeProgressStreamHandlers,
+  options?: OpenAnalyzeProgressStreamOptions
+): () => void {
+  const cleanId = (progressId || "").trim();
+  const Ctor =
+    options?.EventSourceCtor ??
+    (typeof EventSource !== "undefined" ? (EventSource as unknown as new (url: string) => EventSourceLike) : undefined);
+
+  if (!cleanId || !Ctor) {
+    return () => {};
+  }
+
+  const reconnectDelays = options?.reconnectDelaysMs ?? DEFAULT_SSE_RECONNECT_DELAYS_MS;
+  const ticketFn = options?.requestTicket ?? requestAuthTicket;
+  const hasAuthFn = options?.hasAccessToken ?? (() => Boolean(getAccessToken()));
+  const guestInitialDelayMs = options?.initialDelayMs ?? 80;
+
+  let closed = false;
+  let currentEs: EventSourceLike | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryIndex = 0;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const closeCurrentEs = () => {
+    const active = currentEs;
+    currentEs = null;
+    if (active) {
+      try {
+        active.close();
+      } catch (err) {
+        console.debug("Bỏ qua lỗi khi đóng EventSource tiến độ:", err);
+      }
+    }
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearRetryTimer();
+    closeCurrentEs();
+  };
+
+  const parsePayload = (raw?: string): AnalyzeProgressStreamEvent | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<AnalyzeProgressStreamEvent>;
+      if (!parsed || typeof parsed !== "object") return null;
+      return {
+        status: typeof parsed.status === "string" ? parsed.status : "running",
+        stage: typeof parsed.stage === "string" ? parsed.stage : "whisper",
+        percent: typeof parsed.percent === "number" && Number.isFinite(parsed.percent) ? parsed.percent : 0,
+        stageEnd:
+          typeof parsed.stageEnd === "number" && Number.isFinite(parsed.stageEnd)
+            ? parsed.stageEnd
+            : undefined,
+        message: typeof parsed.message === "string" ? parsed.message : undefined,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : undefined,
+      };
+    } catch (err) {
+      console.debug("Bỏ qua payload SSE tiến độ không hợp lệ:", err);
+      return null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || retryIndex >= reconnectDelays.length) {
+      return;
+    }
+    const delayMs = reconnectDelays[retryIndex++];
+    clearRetryTimer();
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void connect(false);
+    }, delayMs);
+  };
+
+  const connect = async (isFirstAttempt: boolean) => {
+    if (closed) return;
+    closeCurrentEs();
+
+    const baseUrl = `${API_BASE}/analyze-progress/${encodeURIComponent(cleanId)}/stream`;
+    let streamUrl = baseUrl;
+
+    if (hasAuthFn()) {
+      let ticket: string | null = null;
+      try {
+        ticket = await ticketFn("SSE", cleanId);
+      } catch (err) {
+        console.debug("Không thể xin vé SSE tiến độ:", err);
+      }
+      if (closed) return;
+      if (!ticket) {
+        scheduleReconnect();
+        return;
+      }
+      streamUrl = `${baseUrl}?ticket=${encodeURIComponent(ticket)}`;
+    } else if (isFirstAttempt && guestInitialDelayMs > 0) {
+      clearRetryTimer();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void connect(false);
+      }, guestInitialDelayMs);
+      return;
+    }
+
+    let es: EventSourceLike;
+    try {
+      es = new Ctor(streamUrl);
+    } catch (err) {
+      console.debug("Không thể khởi tạo EventSource tiến độ:", err);
+      scheduleReconnect();
+      return;
+    }
+    currentEs = es;
+
+    es.addEventListener("progress", (ev) => {
+      if (closed || currentEs !== es) return;
+      retryIndex = 0;
+      const payload = parsePayload(ev?.data);
+      if (payload) {
+        handlers.onProgress(payload);
+      }
+    });
+
+    es.addEventListener("done", (ev) => {
+      if (closed || currentEs !== es) return;
+      const payload = parsePayload(ev?.data);
+      close();
+      if (payload) {
+        handlers.onDone?.(payload);
+      }
+    });
+
+    es.addEventListener("error", (ev) => {
+      if (closed || currentEs !== es) return;
+      const payload = parsePayload(ev?.data);
+      if (payload) {
+        close();
+        handlers.onError?.(payload);
+        return;
+      }
+      // Lỗi mạng / 404 sớm trước khi POST /analyze kịp đăng ký phiên / proxy ngắt:
+      // đóng ngay EventSource cũ để trình duyệt KHÔNG tự gọi lại URL chứa vé SSE đã tiêu thụ.
+      closeCurrentEs();
+      scheduleReconnect();
+    });
+  };
+
+  void connect(true);
+  return close;
+}
+
 export interface SaveProjectPayload {
+  videoId?: number;
+  version?: number;
   user?: string;
   lesson: string;
   video: string;
@@ -447,6 +1043,8 @@ export interface SaveProjectPayload {
 export interface SaveProjectResponse {
   status: string;
   message: string;
+  videoId?: number;
+  version?: number;
   user?: string;
   lesson?: string;
   localDirectory?: string;
@@ -454,24 +1052,38 @@ export interface SaveProjectResponse {
   r2Url?: string;
   files?: string[];
   savedAt?: number;
+  error?: string;
+  latestVersion?: number;
+  latestSegments?: unknown[];
+  latestProject?: Record<string, unknown>;
 }
 
 export async function saveProjectToBackend(
   payload: SaveProjectPayload
 ): Promise<ApiResponse<SaveProjectResponse>> {
   try {
-    const res = await fetch(`${API_BASE}/save`, {
+    const res = await apiFetch(`${API_BASE}/save`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     });
+
+    if (res.status === 409) {
+      const conflictData = (await res.json().catch(() => ({}))) as SaveProjectResponse;
+      return {
+        data: conflictData,
+        error: conflictData.message || "Phiên bản dự án đã cũ, có bản mới hơn trên máy chủ.",
+        source: "api",
+        status: 409,
+      };
+    }
 
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     }
 
     const data: SaveProjectResponse = await res.json();
-    return { data, source: "api" };
+    return { data, source: "api", status: res.status };
   } catch (err) {
     return {
       error: err instanceof Error ? err.message : "Không thể kết nối API lưu dự án",
@@ -498,11 +1110,101 @@ export interface ConcatVideosResponse {
 /**
  * Ghép nối nhiều file clip thành 1 video tổng hợp qua FFmpeg Concat của SV1 (POST /api/video/concat)
  */
+export interface MergeSelectedClipsPayload {
+  videoName: string;
+  videoHash?: string;
+  videoUrl?: string;
+  lesson: string;
+  user?: string;
+  segments: Array<{
+    start: number;
+    end: number;
+    topic?: string;
+    videoName?: string;
+    videoUrl?: string;
+    videoHash?: string;
+  }>;
+}
+
+export interface MergeSelectedClipsResponse {
+  status: string;
+  message: string;
+  file: string;
+  outputFile: string;
+  downloadUrl: string;
+  protectedDownloadUrl?: string;
+  protectedPreviewUrl?: string;
+  outputSizeBytes?: number;
+  executionTimeMs?: number;
+  mergedCount: number;
+}
+
+/**
+ * Cắt và ghép các phân đoạn được tích chọn trên Timeline (kể cả cách quãng) thành 1 file MP4 (POST /api/video/merge-clips).
+ */
+export async function mergeSelectedClipsBackend(
+  payload: MergeSelectedClipsPayload
+): Promise<ApiResponse<MergeSelectedClipsResponse>> {
+  const validSegments = (payload.segments || []).filter(
+    (s) => Number.isFinite(s.start) && Number.isFinite(s.end) && s.start >= 0 && s.end > s.start
+  );
+  if (validSegments.length < 2) {
+    return {
+      error: "Cần tích chọn ít nhất 2 phân đoạn hợp lệ để gộp thành 1 video.",
+      source: "fallback",
+    };
+  }
+
+  try {
+    const res = await apiFetch(`${API_BASE}/merge-clips`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        videoName: payload.videoName,
+        videoHash: payload.videoHash,
+        videoUrl: payload.videoUrl,
+        lesson: payload.lesson || "clips",
+        user: payload.user || "admin",
+        segments: validSegments,
+        async: true,
+      }),
+    });
+
+    if (!res.ok) {
+      let errorMsg = `HTTP ${res.status}: ${res.statusText}`;
+      try {
+        const errJson = (await res.json()) as { error?: string | { message?: string } };
+        if (typeof errJson.error === "string") {
+          errorMsg = errJson.error;
+        } else if (errJson.error && typeof errJson.error.message === "string") {
+          errorMsg = errJson.error.message;
+        }
+      } catch {
+        // Bỏ qua nếu body không phải JSON
+      }
+      throw new Error(errorMsg);
+    }
+
+    const rawData = await res.json();
+    const data = await resolveAsyncExportResult<MergeSelectedClipsResponse>(rawData);
+    if (data.outputFile) {
+      data.protectedDownloadUrl = await resolveProtectedDownloadClipUrl(data.outputFile);
+      data.protectedPreviewUrl = await resolveProtectedPreviewClipUrl(data.outputFile);
+    }
+    return { data, source: "api" };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Không thể gộp các phân đoạn đã chọn",
+      source: "fallback",
+    };
+  }
+}
+
 export async function submitConcatVideos(
   payload: ConcatVideosPayload
 ): Promise<ApiResponse<ConcatVideosResponse>> {
   try {
-    const res = await fetch(`${API_BASE}/concat`, {
+    const res = await apiFetch(`${API_BASE}/concat`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
@@ -537,7 +1239,7 @@ export async function deleteSegmentBackend(
   segmentId: string
 ): Promise<ApiResponse<{ deleted: boolean; message: string; segments?: Segment[] }>> {
   try {
-    const res = await fetch(`${API_BASE}/${videoId}/segments/${encodeURIComponent(segmentId)}`, {
+    const res = await apiFetch(`${API_BASE}/${videoId}/segments/${encodeURIComponent(segmentId)}`, {
       method: "DELETE",
     });
     if (res.ok) {
@@ -547,5 +1249,69 @@ export async function deleteSegmentBackend(
     return { error: `HTTP ${res.status}`, source: "fallback" };
   } catch (err) {
     return { error: String(err), source: "fallback" };
+  }
+}
+
+export interface SaveSegmentsResponse {
+  status: string;
+  videoId: number;
+  totalTopics: number;
+  message: string;
+}
+
+/**
+ * Lấy cấu trúc phân đoạn từ Database theo Video ID (GET /api/video/{id}/segments)
+ */
+export async function getSegments(
+  videoId: number
+): Promise<ApiResponse<SegmentsData>> {
+  try {
+    const res = await apiFetch(buildVideoSegmentsUrl(videoId), {
+      method: "GET",
+      headers: { "Content-Type": "application/json" },
+      cache: "no-store",
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP error ${res.status}: ${res.statusText}`);
+    }
+
+    const data: SegmentsData = await res.json();
+    return { data, source: "api" };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Không thể lấy danh sách phân đoạn từ Database";
+    return {
+      error: message,
+      source: "fallback",
+    };
+  }
+}
+
+/**
+ * Lưu trực tiếp cấu trúc phân đoạn vào Database theo Video ID (POST /api/video/{id}/segments)
+ */
+export async function saveSegments(
+  videoId: number,
+  segs: Segment[]
+): Promise<ApiResponse<SaveSegmentsResponse>> {
+  try {
+    const res = await apiFetch(buildVideoSegmentsUrl(videoId), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(segs),
+    });
+
+    if (!res.ok) {
+      throw new Error(`HTTP error ${res.status}: ${res.statusText}`);
+    }
+
+    const data: SaveSegmentsResponse = await res.json();
+    return { data, source: "api" };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Không thể lưu phân đoạn vào Database";
+    return {
+      error: message,
+      source: "fallback",
+    };
   }
 }

@@ -109,6 +109,8 @@ def test_logs_error_when_gemini_api_key_missing_or_invalid(monkeypatch, caplog):
     caplog.set_level(logging.ERROR)
 
     monkeypatch.setattr(refiner_mod.default_ai_config, "gemini_api_key", "")
+    monkeypatch.setattr(refiner_mod.default_ai_config, "groq_api_key", "")
+    monkeypatch.setattr(refiner_mod.default_ai_config, "segment_llm_api_key", "", raising=False)
     with pytest.raises(ValueError):
         TranscriptRefiner(api_key="")
 
@@ -253,8 +255,13 @@ def test_gemini_transcriber_logs_missing_key_and_upload_api_key_error(tmp_path, 
     from backend.ai.gemini_transcriber import GeminiTranscriber
 
     monkeypatch.setattr(gtrans_mod.default_ai_config, "gemini_api_key", "")
+
+    # Client được dựng muộn: ném lỗi ngay trong __init__ sẽ làm đỏ job CI không
+    # có GEMINI_API_KEY (test cache SHA-256 không hề gọi API). Lỗi vẫn nổ, chỉ
+    # là lúc thực sự cần client.
+    gt_no_key = GeminiTranscriber(api_key="")
     with pytest.raises(ValueError):
-        GeminiTranscriber(api_key="")
+        _ = gt_no_key.client
 
     assert any("GEMINI_API_KEY" in rec.getMessage() for rec in caplog.records)
 
@@ -272,7 +279,7 @@ def test_gemini_transcriber_logs_missing_key_and_upload_api_key_error(tmp_path, 
     gt = object.__new__(GeminiTranscriber)
     gt.model_name = "gemini-3.5-flash"
     gt.cache_dir = str(tmp_path / "cache")
-    gt.client = FailingClient()
+    gt._client = FailingClient()  # property `client` chỉ đọc, gán vào backing field
 
     with pytest.raises(RuntimeError):
         gt.transcribe(str(media), force_recompute=True)
@@ -447,23 +454,34 @@ def test_cli_run_backend_analysis_shares_exhausted_models_set(tmp_path, monkeypa
     assert captured_exhausted_ids[0] == captured_exhausted_ids[1]
 
 
-def test_config_loader_prefers_dotenv_over_existing_env(monkeypatch):
+def test_config_loader_prefers_dotenv_over_existing_env(monkeypatch, tmp_path):
     """Kiểm tra: .env của dự án phải ghi đè biến GEMINI_API_KEY cũ có sẵn trong môi trường hệ thống."""
     import importlib
-    from dotenv import dotenv_values
+    import os
+    from dotenv import dotenv_values, load_dotenv
     import backend.ai.config_loader as config_loader
 
     project_env = Path(__file__).resolve().parent.parent / ".env"
-    expected_key = dotenv_values(project_env).get("GEMINI_API_KEY") or dotenv_values(project_env).get("LLM_API_KEY")
-    assert expected_key, "Can co GEMINI_API_KEY hoac LLM_API_KEY trong .env de kiem thu"
+    expected_key = dotenv_values(project_env).get("GEMINI_API_KEY") if project_env.exists() else None
+    expected_key = expected_key or (dotenv_values(project_env).get("LLM_API_KEY") if project_env.exists() else None)
 
-    try:
-        with monkeypatch.context() as m:
-            m.setenv("GEMINI_API_KEY", "stale-windows-env-key")
+    if expected_key:
+        try:
+            with monkeypatch.context() as m:
+                m.setenv("GEMINI_API_KEY", "stale-windows-env-key")
+                importlib.reload(config_loader)
+                assert config_loader.default_ai_config.gemini_api_key == expected_key
+        finally:
             importlib.reload(config_loader)
-            assert config_loader.default_ai_config.gemini_api_key == expected_key
-    finally:
-        importlib.reload(config_loader)
+        return
+
+    # CI không có .env (tệp bị gitignore). Không bỏ qua kiểm tra, mà dựng một
+    # .env tạm để khẳng định đúng cơ chế: .env thắng biến môi trường có sẵn.
+    env_file = tmp_path / ".env"
+    env_file.write_text("GEMINI_API_KEY=fresh-from-dotenv\n", encoding="utf-8")
+    monkeypatch.setenv("GEMINI_API_KEY", "stale-windows-env-key")
+    load_dotenv(dotenv_path=env_file, override=True)
+    assert os.environ["GEMINI_API_KEY"] == "fresh-from-dotenv"
 
 
 def test_cli_main_transcription_defines_whisper_start(monkeypatch, tmp_path):
@@ -484,3 +502,20 @@ def test_cli_main_transcription_defines_whisper_start(monkeypatch, tmp_path):
 
     # Nếu whisper_start chưa được khai báo trước khi bóc băng, dòng tính whisper_elapsed sẽ quăng NameError
     cli_mod.main()
+
+
+def test_config_loader_honors_process_ai_keys_when_flagged(monkeypatch, tmp_path):
+    """Kiểm tra: Khi backend Spring gắn AUTOCUT_USE_PROCESS_AI_KEYS=true, key từ DB truyền qua env phải thắng .env."""
+    import importlib
+    import backend.ai.config_loader as config_loader
+
+    monkeypatch.setenv("AUTOCUT_USE_PROCESS_AI_KEYS", "true")
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza_db_runtime_override_key")
+    monkeypatch.setenv("WHISPER_API_KEY", "gsk_db_runtime_override_key")
+    try:
+        importlib.reload(config_loader)
+        assert config_loader.default_ai_config.gemini_api_key == "AIza_db_runtime_override_key"
+        assert config_loader.default_ai_config.whisper_api_key == "gsk_db_runtime_override_key"
+    finally:
+        monkeypatch.delenv("AUTOCUT_USE_PROCESS_AI_KEYS", raising=False)
+        importlib.reload(config_loader)

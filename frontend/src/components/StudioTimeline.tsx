@@ -2,7 +2,17 @@
 
 import React, { useState, useEffect, useRef, useMemo, useCallback } from "react";
 import { Segment, TranscriptData, JoinedVideoClip } from "@/types";
-import { formatTime, recalculateParts, slugify } from "@/lib/utils";
+import { formatTime, slugify, splitSegment } from "@/lib/utils";
+import { computeScrubTime } from "@/lib/playbackSync";
+import {
+  MAX_MERGE_SELECTION,
+  reconcileSelectedSegmentIds,
+  getCheckedSegmentsInOrder,
+  canMergeSelectedSegments,
+  getTimelineMergeValidation,
+  getSelectableSegmentIds,
+  toggleAdjacentPairSegmentId,
+} from "@/lib/mergeSelection";
 import {
   Play,
   Pause,
@@ -19,7 +29,21 @@ import {
   Plus,
   Link2,
   Film,
+  Check,
+  Combine,
+  Loader2,
+  X,
+  Eye,
+  EyeOff,
+  Volume2,
+  VolumeX,
 } from "lucide-react";
+import {
+  buildWaveformBars,
+  computeWaveformBarState,
+  loadAudioTrackVisible,
+  saveAudioTrackVisible,
+} from "@/lib/audioWaveform";
 
 interface StudioTimelineProps {
   segments: Segment[];
@@ -33,12 +57,17 @@ interface StudioTimelineProps {
   joinedVideos?: JoinedVideoClip[];
   volume?: number;
   isMuted?: boolean;
+  audioPeaks?: number[];
+  isMergingSelectedClips?: boolean;
+  checkedSegmentIds?: string[];
+  onCheckedSegmentIdsChange?: (ids: string[]) => void;
   onUndo?: () => void;
   onRedo?: () => void;
   onTogglePlay?: () => void;
   onSeek: (time: number) => void;
   onSelectSegment: (id: string) => void;
   onUpdateSegments: (newSegments: Segment[]) => void;
+  onMergeSelectedClips?: (selectedSegments: Segment[]) => Promise<boolean | void> | boolean | void;
   onVolumeChange?: (vol: number) => void;
   onToggleMute?: () => void;
   onOpenSegmentDetail?: (segment: Segment, index: number) => void;
@@ -52,13 +81,22 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   isPlaying,
   canUndo = false,
   canRedo = false,
+  transcript,
   joinedVideos = [],
+  volume = 100,
+  isMuted = false,
+  audioPeaks = [],
+  isMergingSelectedClips = false,
+  checkedSegmentIds: controlledCheckedIds,
+  onCheckedSegmentIdsChange,
   onUndo,
   onRedo,
   onTogglePlay,
   onSeek,
   onSelectSegment,
   onUpdateSegments,
+  onMergeSelectedClips,
+  onToggleMute,
   onOpenSegmentDetail,
 }) => {
   const [internalPlaying, setInternalPlaying] = useState(false);
@@ -72,6 +110,74 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   }, [onTogglePlay]);
 
   const [zoomLevel, setZoomLevel] = useState(100);
+  const [isAudioTrackVisible, setIsAudioTrackVisible] = useState(true);
+
+  useEffect(() => {
+    setIsAudioTrackVisible(loadAudioTrackVisible());
+  }, []);
+
+  const handleToggleAudioTrack = useCallback(() => {
+    setIsAudioTrackVisible((prev) => {
+      const next = !prev;
+      saveAudioTrackVisible(next);
+      return next;
+    });
+  }, []);
+  const [internalCheckedIds, setInternalCheckedIds] = useState<string[]>([]);
+  const rawCheckedIds = controlledCheckedIds ?? internalCheckedIds;
+
+  const updateCheckedIds = useCallback(
+    (updater: string[] | ((prev: string[]) => string[])) => {
+      if (onCheckedSegmentIdsChange) {
+        const next = typeof updater === "function" ? updater(rawCheckedIds) : updater;
+        onCheckedSegmentIdsChange(next);
+      } else {
+        setInternalCheckedIds(updater);
+      }
+    },
+    [onCheckedSegmentIdsChange, rawCheckedIds]
+  );
+
+  const validCheckedIds = useMemo(
+    () => reconcileSelectedSegmentIds(rawCheckedIds, segments),
+    [rawCheckedIds, segments]
+  );
+
+  const canMergeChecked = canMergeSelectedSegments(validCheckedIds);
+  const mergeValidation = useMemo(
+    () => getTimelineMergeValidation(segments, validCheckedIds, joinedVideos),
+    [segments, validCheckedIds, joinedVideos]
+  );
+  const selectableIds = useMemo(
+    () => getSelectableSegmentIds(segments, validCheckedIds, joinedVideos),
+    [segments, validCheckedIds, joinedVideos]
+  );
+  const hasActiveSelectionFilter = validCheckedIds.length > 0;
+
+  const handleToggleCheck = useCallback(
+    (segmentId: string) => {
+      updateCheckedIds((prev) =>
+        toggleAdjacentPairSegmentId(
+          segments,
+          reconcileSelectedSegmentIds(prev, segments),
+          segmentId,
+          joinedVideos
+        )
+      );
+    },
+    [segments, joinedVideos, updateCheckedIds]
+  );
+
+  const handleMergeCheckedClick = useCallback(async () => {
+    if (!onMergeSelectedClips || !canMergeChecked || isMergingSelectedClips) {
+      return;
+    }
+    const chosen = getCheckedSegmentsInOrder(segments, validCheckedIds);
+    const result = await onMergeSelectedClips(chosen);
+    if (result !== false) {
+      updateCheckedIds([]);
+    }
+  }, [onMergeSelectedClips, canMergeChecked, isMergingSelectedClips, segments, validCheckedIds, updateCheckedIds]);
 
   // Resizable timeline height (kéo lên kéo xuống)
   const [timelineHeight, setTimelineHeight] = useState<number>(() => {
@@ -152,12 +258,18 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [togglePlay, currentTime, totalDuration, onSeek, onUndo, onRedo, canUndo, canRedo]);
 
+  const getTargetTimeFromPointer = (clientX: number): number => {
+    const el = timelineContainerRef.current;
+    if (!el) return currentTime;
+    const rect = el.getBoundingClientRect();
+    const padRight = typeof window !== "undefined" ? parseFloat(window.getComputedStyle(el).paddingRight) || 0 : 0;
+    return computeScrubTime(clientX, rect.left, rect.width, padRight, totalDuration);
+  };
+
   const handlePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.button !== 0 || !timelineContainerRef.current) return;
     setIsScrubbing(true);
-    const rect = timelineContainerRef.current.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const targetTime = Number((ratio * totalDuration).toFixed(1));
+    const targetTime = getTargetTimeFromPointer(e.clientX);
     onSeek(targetTime);
 
     const targetSeg = segments.find((s) => targetTime >= s.start && targetTime <= s.end);
@@ -173,17 +285,12 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (!timelineContainerRef.current) return;
-    const rect = timelineContainerRef.current.getBoundingClientRect();
-    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-    const targetTime = Number((ratio * totalDuration).toFixed(1));
-
-    if (isScrubbing) {
-      onSeek(targetTime);
-      const targetSeg = segments.find((s) => targetTime >= s.start && targetTime <= s.end);
-      if (targetSeg) {
-        onSelectSegment(targetSeg.id);
-      }
+    if (!isScrubbing || !timelineContainerRef.current) return;
+    const targetTime = getTargetTimeFromPointer(e.clientX);
+    onSeek(targetTime);
+    const targetSeg = segments.find((s) => targetTime >= s.start && targetTime <= s.end);
+    if (targetSeg) {
+      onSelectSegment(targetSeg.id);
     }
   };
 
@@ -230,36 +337,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
     }
 
     const orig = segments[targetIdx];
-    const seg1: Segment = {
-      ...orig,
-      id: `${orig.id}_a`,
-      end: splitTime,
-      topic: `${orig.topic} (Phần 1)`,
-      slug: slugify(`${orig.topic} p1`),
-      parts: recalculateParts(
-        orig.start,
-        splitTime,
-        `${orig.section_no.toString().padStart(2, "0")}_${slugify(orig.section)}`,
-        orig.topic_no,
-        slugify(`${orig.topic} p1`)
-      ),
-    };
-
-    const seg2: Segment = {
-      ...orig,
-      id: `${orig.id}_b`,
-      start: splitTime,
-      topic: `${orig.topic} (Phần 2)`,
-      slug: slugify(`${orig.topic} p2`),
-      topic_no: orig.topic_no + 1,
-      parts: recalculateParts(
-        splitTime,
-        orig.end,
-        `${orig.section_no.toString().padStart(2, "0")}_${slugify(orig.section)}`,
-        orig.topic_no + 1,
-        slugify(`${orig.topic} p2`)
-      ),
-    };
+    const [seg1, seg2] = splitSegment(orig, splitTime);
 
     const newSegments = [...segments];
     newSegments.splice(targetIdx, 1, seg1, seg2);
@@ -340,20 +418,34 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
     return gaps;
   }, [segments, totalDuration]);
 
-  // Audio waveform vertical bars matching emerald green in reference image
+  // Biên độ sóng âm: ưu tiên peaks thật từ Backend, fallback theo mật độ lời thoại từ transcript
   const waveformBars = useMemo(() => {
-    const count = 90;
-    const bars: number[] = [];
-
-    for (let i = 0; i < count; i++) {
-      const wave1 = Math.sin(i * 0.28) * 35;
-      const wave2 = Math.cos(i * 0.6) * 20;
-      const noise = Math.abs(Math.sin((i + 1) * 23.7)) * 25;
-      const height = Math.min(95, Math.max(25, Math.round(50 + wave1 + wave2 + noise)));
-      bars.push(height);
+    const count = 96;
+    if (audioPeaks && audioPeaks.length > 0) {
+      const bars: number[] = [];
+      const bucketSize = audioPeaks.length / count;
+      for (let i = 0; i < count; i++) {
+        const startIdx = Math.floor(i * bucketSize);
+        const endIdx = Math.max(startIdx + 1, Math.floor((i + 1) * bucketSize));
+        let maxPeak = 0;
+        for (let j = startIdx; j < endIdx && j < audioPeaks.length; j++) {
+          if (audioPeaks[j] > maxPeak) {
+            maxPeak = audioPeaks[j];
+          }
+        }
+        bars.push(Math.min(100, Math.max(8, Math.round(maxPeak))));
+      }
+      return bars;
     }
-    return bars;
-  }, []);
+
+    return buildWaveformBars({
+      count,
+      duration: totalDuration,
+      transcript,
+    });
+  }, [audioPeaks, totalDuration, transcript]);
+
+  const isAudioEffectivelyMuted = isMuted || volume <= 0;
 
   // Generate ruler markers: 00:00, 00:53, 01:47, 02:40, 03:34, 04:27, 05:21, 06:14...
   const rulerTicks = useMemo(() => {
@@ -372,10 +464,14 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   // Position of red playhead line
   const playheadPercent = (currentTime / Math.max(1, totalDuration)) * 100;
 
+  const effectiveTimelineHeight = isAudioTrackVisible
+    ? timelineHeight
+    : Math.max(168, timelineHeight - 64);
+
   return (
     <div
-      style={{ height: `${timelineHeight}px` }}
-      className="bg-white/75 dark:bg-black/60 backdrop-blur-md border-t border-slate-200/80 dark:border-white/10 shrink-0 select-none flex flex-col z-20 text-slate-800 dark:text-slate-100 shadow-[0_-1px_3px_rgba(0,0,0,0.02)] relative transition-colors duration-200"
+      style={{ height: `${effectiveTimelineHeight}px` }}
+      className="bg-white/75 dark:bg-black/60 backdrop-blur-md border-t border-slate-200/80 dark:border-white/10 shrink-0 select-none flex flex-col z-20 text-slate-800 dark:text-slate-100 shadow-[0_-1px_3px_rgba(0,0,0,0.02)] relative transition-[height,background-color,border-color] duration-200 ease-out"
     >
       {/* Thanh kéo điều chỉnh độ cao Timeline (Kéo lên kéo xuống) */}
       <div
@@ -448,6 +544,52 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           >
             <Trash2 className="w-4 h-4" />
           </button>
+
+          {/* Gộp các phân đoạn liền kề đã tích ngay trên track Nội dung */}
+          <div className="flex items-center gap-1">
+            <button
+              type="button"
+              onClick={handleMergeCheckedClick}
+              disabled={!canMergeChecked || isMergingSelectedClips}
+              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold border transition ${
+                canMergeChecked && !isMergingSelectedClips
+                  ? mergeValidation.ok
+                    ? "bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-xs cursor-pointer"
+                    : "bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700 shadow-2xs cursor-pointer"
+                  : "bg-slate-100 dark:bg-white/5 text-slate-400 dark:text-slate-500 border-slate-200/80 dark:border-white/10 cursor-not-allowed"
+              }`}
+              title={
+                canMergeChecked
+                  ? mergeValidation.ok
+                    ? `Gộp ${validCheckedIds.length} phân đoạn đã tích thành 1 đoạn trên track Nội dung`
+                    : mergeValidation.reason
+                  : `Tích chọn ${MAX_MERGE_SELECTION} phân đoạn liền kề bên dưới để gộp trên timeline`
+              }
+            >
+              {isMergingSelectedClips ? (
+                <Loader2 className="w-4 h-4 animate-spin" />
+              ) : (
+                <Combine className="w-4 h-4" />
+              )}
+              <span>
+                {isMergingSelectedClips
+                  ? "Đang gộp..."
+                  : validCheckedIds.length > 0
+                  ? `Gộp (${validCheckedIds.length}/${MAX_MERGE_SELECTION})`
+                  : "Gộp"}
+              </span>
+            </button>
+            {validCheckedIds.length > 0 && !isMergingSelectedClips && (
+              <button
+                type="button"
+                onClick={() => updateCheckedIds([])}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition cursor-pointer"
+                title="Bỏ tích tất cả"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
 
           <div className="w-[1px] h-4 bg-slate-200 mx-1" />
 
@@ -554,6 +696,31 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
             </button>
           </div>
 
+          {/* Nút bật/tắt track Âm thanh */}
+          <button
+            type="button"
+            onClick={handleToggleAudioTrack}
+            aria-expanded={isAudioTrackVisible}
+            aria-pressed={isAudioTrackVisible}
+            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-sm font-semibold shadow-2xs transition cursor-pointer ${
+              isAudioTrackVisible
+                ? "border-emerald-200 dark:border-emerald-800/70 bg-emerald-50/90 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/50"
+                : "border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-600 dark:text-slate-300"
+            }`}
+            title={
+              isAudioTrackVisible
+                ? "Ẩn track âm thanh khỏi timeline"
+                : "Hiện track âm thanh trên timeline"
+            }
+          >
+            {isAudioTrackVisible ? (
+              <Eye className="w-4 h-4 shrink-0" />
+            ) : (
+              <EyeOff className="w-4 h-4 shrink-0" />
+            )}
+            <span>Âm thanh</span>
+          </button>
+
           {/* Nút "+ Công cụ" */}
           <button
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 text-sm font-semibold shadow-2xs transition"
@@ -568,13 +735,13 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
       {/* 2. Multi-Track Timeline Canvas with Red Playhead */}
       <div className="flex bg-white/40 dark:bg-black/30 overflow-x-auto overflow-y-auto relative flex-1 min-h-0">
         {/* Left Track Names: "Nội dung" and "Âm thanh" */}
-        <div className="w-28 bg-white/60 dark:bg-black/40 backdrop-blur-xs shrink-0 flex flex-col select-none z-20 pl-4 pr-2 border-r border-slate-200/80 dark:border-white/10 sticky left-0 text-slate-800 dark:text-slate-100">
+        <div className="min-w-36 w-auto bg-white/60 dark:bg-black/40 backdrop-blur-xs shrink-0 flex flex-col select-none z-20 pl-3 pr-2 border-r border-slate-200/80 dark:border-white/10 sticky left-0 text-slate-800 dark:text-slate-100">
           {/* Ruler space */}
           <div className="h-8" />
 
           {/* Video Sequence Strip Label */}
           {joinedVideos && joinedVideos.length > 1 && (
-            <div className="h-6 flex items-center text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+            <div className="min-h-6 py-0.5 flex items-center text-[11px] font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
               Ghép ({joinedVideos.length} video)
             </div>
           )}
@@ -584,9 +751,44 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
             Nội dung
           </div>
 
-          {/* Track 2 Label: Âm thanh */}
-          <div className="h-16 flex items-center text-sm font-bold text-slate-800 dark:text-slate-100">
-            Âm thanh
+          {/* Track 2 Label: Âm thanh (có nút tắt tiếng & ẩn nhanh) */}
+          <div
+            aria-hidden={!isAudioTrackVisible}
+            className={`flex items-center justify-between gap-1 text-xs font-bold text-slate-800 dark:text-slate-100 transition-all duration-200 ease-out overflow-hidden ${
+              isAudioTrackVisible ? "h-16 opacity-100" : "h-0 opacity-0 pointer-events-none"
+            }`}
+          >
+            <span className="whitespace-nowrap text-sm">Âm thanh</span>
+            <div className="flex items-center gap-0.5 shrink-0">
+              {onToggleMute && (
+                <button
+                  type="button"
+                  tabIndex={isAudioTrackVisible ? 0 : -1}
+                  onClick={onToggleMute}
+                  className={`p-1 rounded-md transition cursor-pointer ${
+                    isAudioEffectivelyMuted
+                      ? "text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/50 hover:bg-rose-100"
+                      : "text-emerald-600 dark:text-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40"
+                  }`}
+                  title={isAudioEffectivelyMuted ? "Bật tiếng video" : "Tắt tiếng video"}
+                >
+                  {isAudioEffectivelyMuted ? (
+                    <VolumeX className="w-3.5 h-3.5" />
+                  ) : (
+                    <Volume2 className="w-3.5 h-3.5" />
+                  )}
+                </button>
+              )}
+              <button
+                type="button"
+                tabIndex={isAudioTrackVisible ? 0 : -1}
+                onClick={handleToggleAudioTrack}
+                className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/10 transition cursor-pointer"
+                title="Ẩn track âm thanh"
+              >
+                <EyeOff className="w-3.5 h-3.5" />
+              </button>
+            </div>
           </div>
         </div>
 
@@ -596,11 +798,13 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onPointerCancel={handlePointerUp}
           style={{ minWidth: `${Math.max(100, zoomLevel)}%` }}
-          className={`flex-1 flex flex-col relative select-none pr-6 ${
+          className={`flex-1 flex flex-col select-none pr-6 ${
             isScrubbing ? "cursor-ew-resize" : "cursor-pointer"
           }`}
         >
+          <div className="relative flex-1 flex flex-col">
           {/* Top Ruler Bar */}
           <div className="h-8 relative text-xs font-mono font-medium text-slate-500 dark:text-slate-400 flex items-center overflow-hidden border-b border-slate-200/80 dark:border-white/10">
             {rulerTicks.map((tick, i) => (
@@ -629,6 +833,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                 return (
                   <div
                     key={v.id || `joined_${vIdx}`}
+                    onPointerDown={(e) => e.stopPropagation()}
                     onClick={() => onSeek(v.startOffset)}
                     style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
                     className={`absolute top-0.5 bottom-0.5 px-2 rounded-md text-[11px] font-bold flex items-center gap-1.5 border truncate shadow-2xs cursor-pointer hover:brightness-95 active:scale-[0.99] transition-all select-none ${
@@ -673,6 +878,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                 className="absolute top-1 bottom-1 px-0.5 z-0"
               >
                 <div
+                  onPointerDown={(e) => e.stopPropagation()}
                   onClick={(e) => {
                     e.stopPropagation();
                     onSeek(gap.end);
@@ -698,6 +904,10 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                 ((seg.end - seg.start) / Math.max(1, totalDuration)) * 100
               );
               const isSelected = activeSegmentId === seg.id;
+              const isChecked = validCheckedIds.includes(seg.id);
+              const isSelectable = selectableIds.has(seg.id);
+              const isDimmedBySelection = hasActiveSelectionFilter && !isChecked && !isSelectable;
+              const isAdjacentCandidate = hasActiveSelectionFilter && !isChecked && isSelectable;
               const isAppendedSeg = seg.isAppended || (seg.videoIndex && seg.videoIndex > 1);
 
               return (
@@ -713,17 +923,31 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                     onClick={(e) => {
                       e.stopPropagation();
                       onSelectSegment(seg.id);
-                      onSeek(seg.start);
-                      // Mở Modal chi tiết phân đoạn khi click
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      onSelectSegment(seg.id);
                       if (onOpenSegmentDetail) {
                         onOpenSegmentDetail(seg, idx + 1);
                       }
                     }}
                     title={`#${idx + 1} ${seg.topic} (${formatTime(seg.end - seg.start)}) ${
                       isAppendedSeg ? "[Nối tiếp]" : ""
-                    } - Nhấp để xem chi tiết`}
+                    }${
+                      isDimmedBySelection
+                        ? validCheckedIds.length >= MAX_MERGE_SELECTION
+                          ? " - Đã chọn đủ 2 phân đoạn liền kề"
+                          : " - Không liền kề nên tạm khóa chọn gộp"
+                        : " - Nhấp để tua tại chỗ • Nhấp đúp để xem chi tiết"
+                    }`}
                     className={`w-full h-full rounded-xl border transition-all duration-150 flex flex-col justify-between p-2.5 cursor-pointer shadow-2xs overflow-hidden select-none ${
-                      isSelected
+                      isChecked
+                        ? "bg-amber-50 dark:bg-amber-950/50 border-amber-500 dark:border-amber-400 ring-2 ring-amber-400/70 z-10 shadow-xs"
+                        : isDimmedBySelection
+                        ? "bg-slate-900/15 dark:bg-black/75 border-slate-300/60 dark:border-slate-800 opacity-40 grayscale brightness-75 z-0"
+                        : isAdjacentCandidate
+                        ? "bg-emerald-50/90 dark:bg-emerald-950/60 border-emerald-400 dark:border-emerald-500 ring-2 ring-emerald-400/70 z-10 shadow-2xs"
+                        : isSelected
                         ? isAppendedSeg
                           ? "bg-[#d1fae5] dark:bg-emerald-950/80 border-emerald-600 dark:border-emerald-500 ring-2 ring-emerald-300 dark:ring-emerald-700/60 z-10 shadow-xs"
                           : "bg-[#e0e7ff] dark:bg-indigo-950/80 border-indigo-500 dark:border-indigo-400 ring-2 ring-indigo-200 dark:ring-indigo-700/60 z-10 shadow-xs"
@@ -732,15 +956,50 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                         : "bg-[#eef2ff] dark:bg-indigo-950/40 border-indigo-200 dark:border-indigo-800/80 hover:border-indigo-400 dark:hover:border-indigo-600 z-0"
                     }`}
                   >
-                    {/* Top Row: Title + Duration */}
+                    {/* Top Row: Checkbox + Title + Duration */}
                     <div className="flex items-center justify-between gap-1.5 min-w-0">
-                      <span
-                        className={`text-sm font-bold truncate min-w-0 ${
-                          isAppendedSeg ? "text-emerald-950 dark:text-emerald-200" : "text-slate-900 dark:text-slate-100"
-                        }`}
-                      >
-                        #{idx + 1} {seg.topic}
-                      </span>
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <button
+                          type="button"
+                          role="checkbox"
+                          disabled={!isSelectable}
+                          aria-checked={isChecked}
+                          aria-disabled={!isSelectable}
+                          tabIndex={isSelectable ? 0 : -1}
+                          aria-label={`Tích chọn đoạn #${idx + 1}: ${seg.topic}`}
+                          title={
+                            isChecked
+                              ? "Bỏ tích phân đoạn này"
+                              : isDimmedBySelection
+                              ? validCheckedIds.length >= MAX_MERGE_SELECTION
+                                ? "Đã chọn đủ 2 phân đoạn liền kề"
+                                : "Chỉ có thể chọn phân đoạn liền kề để gộp"
+                              : "Tích chọn phân đoạn liền kề để gộp"
+                          }
+                          onPointerDown={(e) => e.stopPropagation()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (!isSelectable) return;
+                            handleToggleCheck(seg.id);
+                          }}
+                          className={`w-4 h-4 rounded flex items-center justify-center border shrink-0 transition ${
+                            isChecked
+                              ? "bg-amber-500 border-amber-600 text-white shadow-2xs cursor-pointer"
+                              : isDimmedBySelection
+                              ? "invisible opacity-0 pointer-events-none cursor-not-allowed bg-slate-200 border-slate-300 text-transparent"
+                              : "bg-white/95 dark:bg-slate-900/90 border-slate-400 dark:border-slate-500 hover:border-indigo-600 text-transparent cursor-pointer"
+                          }`}
+                        >
+                          <Check className="w-3 h-3 stroke-[3]" />
+                        </button>
+                        <span
+                          className={`text-sm font-bold truncate min-w-0 ${
+                            isAppendedSeg ? "text-emerald-950 dark:text-emerald-200" : "text-slate-900 dark:text-slate-100"
+                          }`}
+                        >
+                          #{idx + 1} {seg.topic}
+                        </span>
+                      </div>
                       <span
                         className={`text-xs font-mono font-bold ml-1 shrink-0 px-1.5 py-0.5 rounded shadow-2xs ${
                           isAppendedSeg
@@ -795,24 +1054,72 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
               })}
           </div>
 
-          {/* Track 2: Âm thanh (Emerald green waveform inside mint pill container) */}
-          <div className="h-16 relative w-full flex items-center py-1">
-            <div className="w-full h-full bg-[#ecfdf5] dark:bg-emerald-950/40 rounded-2xl border border-emerald-200/90 dark:border-emerald-800/60 flex items-center justify-between px-3 gap-0.5 overflow-hidden">
+          {/* Track 2: Âm thanh (Dynamic reactive waveform + smooth show/hide collapse) */}
+          <div
+            aria-hidden={!isAudioTrackVisible}
+            className={`relative w-full flex items-center transition-all duration-200 ease-out overflow-hidden ${
+              isAudioTrackVisible
+                ? "h-16 py-1 opacity-100"
+                : "h-0 py-0 opacity-0 pointer-events-none"
+            }`}
+          >
+            <div
+              className={`w-full h-full rounded-2xl border flex items-center justify-between px-3 gap-0.5 overflow-hidden relative transition-colors duration-200 ${
+                isAudioEffectivelyMuted
+                  ? "bg-slate-100/80 dark:bg-slate-900/50 border-slate-200/90 dark:border-white/10"
+                  : playing
+                  ? "bg-[#ecfdf5] dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700/80 shadow-[inset_0_0_12px_rgba(16,185,129,0.12)]"
+                  : "bg-[#ecfdf5] dark:bg-emerald-950/40 border-emerald-200/90 dark:border-emerald-800/60"
+              }`}
+            >
               {waveformBars.map((height, i) => {
-                const barTime = (i / Math.max(1, waveformBars.length)) * totalDuration;
-                const isInDeletedGap = deletedGaps.some(
-                  (g) => barTime >= g.start && barTime <= g.end
-                );
+                const barState = computeWaveformBarState({
+                  barIndex: i,
+                  barCount: waveformBars.length,
+                  baseHeight: height,
+                  currentTime,
+                  totalDuration,
+                  deletedGaps,
+                  isPlaying: playing,
+                  isMuted,
+                  volume,
+                  isVisible: isAudioTrackVisible,
+                });
+
+                const barStyle: React.CSSProperties & Record<string, string | number> = {
+                  height: `${height}%`,
+                  "--wave-scale": barState.scale,
+                  "--wave-duration": `${barState.animationDurationMs}ms`,
+                  "--wave-delay": `${barState.animationDelayMs}ms`,
+                };
+
+                const barColorClass = barState.isInDeletedGap
+                  ? "bg-slate-300 dark:bg-slate-700 opacity-20"
+                  : isAudioEffectivelyMuted
+                  ? "bg-slate-400/75 dark:bg-slate-600/75"
+                  : barState.isNearPlayhead
+                  ? "bg-emerald-400 dark:bg-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.55)]"
+                  : barState.isPlayed
+                  ? "bg-[#10b981] dark:bg-emerald-400"
+                  : "bg-emerald-400/60 dark:bg-emerald-600/65";
+
                 return (
                   <div
                     key={i}
-                    style={{ height: `${height}%` }}
-                    className={`w-1 rounded-full shrink-0 transition-all duration-150 ${
-                      isInDeletedGap ? "bg-slate-300 opacity-20" : "bg-[#10b981]"
-                    }`}
+                    style={barStyle}
+                    className={`w-1 rounded-full shrink-0 autocut-wave-bar transition-[transform,background-color,opacity] duration-200 ease-out ${
+                      barState.isAnimating ? "autocut-wave-bar-active" : ""
+                    } ${barColorClass}`}
                   />
                 );
               })}
+
+              {isAudioEffectivelyMuted && (
+                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 px-2 py-0.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-white/10 text-[10px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1 shadow-2xs">
+                  <VolumeX className="w-3 h-3 text-rose-500" />
+                  <span>Đã tắt tiếng</span>
+                </div>
+              )}
             </div>
           </div>
 
@@ -825,6 +1132,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
             <div className="w-4 h-4 bg-[#ef4444] rounded-full shadow-md -mt-0.5 ring-2 ring-white" />
             {/* Red vertical needle line */}
             <div className="w-[2px] bg-[#ef4444] flex-1" />
+          </div>
           </div>
         </div>
       </div>
