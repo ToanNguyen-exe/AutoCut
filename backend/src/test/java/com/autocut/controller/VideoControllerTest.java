@@ -233,10 +233,16 @@ class VideoControllerTest {
         Assertions.assertEquals(HttpStatus.OK, peaksResponse.getStatusCode());
         Assertions.assertNotNull(peaksResponse.getBody());
 
-        com.fasterxml.jackson.databind.JsonNode node = (com.fasterxml.jackson.databind.JsonNode) peaksResponse.getBody();
-        Assertions.assertTrue(node.has("peaks"));
-        Assertions.assertEquals(6, node.get("peaks").size());
-        Assertions.assertEquals(80, node.get("peaks").get(2).asInt());
+        // Spring Boot 4 serialize HTTP bằng Jackson 3 nên controller trả object Java thuần
+        // (Map/List/số) chứ không trả com.fasterxml JsonNode — chính JsonNode là thứ gây ra
+        // lỗi "array/bigDecimal/nodeType" trong response trước đây.
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> node = (java.util.Map<String, Object>) peaksResponse.getBody();
+        Assertions.assertTrue(node.containsKey("peaks"));
+        @SuppressWarnings("unchecked")
+        java.util.List<Object> peaks = (java.util.List<Object>) node.get("peaks");
+        Assertions.assertEquals(6, peaks.size());
+        Assertions.assertEquals(80, ((Number) peaks.get(2)).intValue());
 
         // Dọn dẹp tệp test
         java.nio.file.Files.deleteIfExists(peaksFile);
@@ -332,12 +338,24 @@ class VideoControllerTest {
         Assertions.assertEquals(HttpStatus.OK, res.getStatusCode(),
                 "getPeaks phải đọc được peaks.json mà saveProject vừa ghi — nếu 400/404 thì sóng âm luôn là bản giả");
 
-        com.fasterxml.jackson.databind.JsonNode node =
-                (com.fasterxml.jackson.databind.JsonNode) res.getBody();
+        @SuppressWarnings("unchecked")
+        java.util.Map<String, Object> node = (java.util.Map<String, Object>) res.getBody();
         Assertions.assertNotNull(node, "phải trả về nội dung peaks.json");
-        Assertions.assertTrue(node.has("peaks"));
-        Assertions.assertEquals(4, node.get("peaks").size());
-        Assertions.assertEquals(90, node.get("peaks").get(2).asInt());
+        Assertions.assertTrue(node.containsKey("peaks"));
+        @SuppressWarnings("unchecked")
+        java.util.List<Object> peaks = (java.util.List<Object>) node.get("peaks");
+        Assertions.assertEquals(4, peaks.size());
+        Assertions.assertEquals(90, ((Number) peaks.get(2)).intValue());
+
+        // Hồi quy: trước đây controller trả thẳng com.fasterxml JsonNode nên Jackson 3
+        // (Spring Boot 4) serialize các getter nội bộ của nó thành "array"/"nodeType"/
+        // "bigDecimal"… Response phải là dữ liệu thật, không được lẫn key nội bộ đó.
+        Assertions.assertFalse(node.containsKey("nodeType"),
+                "response không được chứa getter nội bộ của JsonNode (nodeType)");
+        Assertions.assertFalse(node.containsKey("containerNode"),
+                "response không được chứa getter nội bộ của JsonNode (containerNode)");
+        Assertions.assertFalse(node.containsKey("bigDecimal"),
+                "response không được chứa getter nội bộ của JsonNode (bigDecimal)");
 
         // Dọn dẹp — thư mục khoá theo userId, không theo email trong payload.
         java.nio.file.Path projectRoot = com.autocut.service.PythonRuntime.resolveProjectRoot();
