@@ -877,6 +877,9 @@ export default function Home() {
           "success",
           `Đã lưu dự án thành công cho user: ${payload.user}!${res.data.cloudUrl ? " Đã đồng bộ Cloudflare R2." : ""}`
         );
+      } else if (res.error) {
+        // Có lỗi thật từ server (401/403/500...): báo cho người dùng, không giả vờ thành công.
+        showToast("error", res.error);
       } else {
         showToast("info", "Đã lưu dự án vào bộ nhớ cục bộ.");
       }
