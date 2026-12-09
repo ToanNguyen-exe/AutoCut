@@ -227,6 +227,18 @@ export async function fetchVideoPeaks(
       method: "GET",
       cache: "no-store",
     });
+    if (res.status === 401 || res.status === 403) {
+      // F02: /peaks chỉ trả dữ liệu của chính chủ. Chưa đăng nhập thì báo rõ,
+      // không im lặng trả mảng rỗng khiến thanh sóng âm trông như "không có tiếng".
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: { message?: string };
+      };
+      return {
+        error: body.error?.message || "Cần đăng nhập để xem sóng âm.",
+        source: "api",
+        status: res.status,
+      };
+    }
     if (!res.ok) {
       throw new Error(`HTTP error ${res.status}: ${res.statusText}`);
     }
@@ -1075,6 +1087,23 @@ export async function saveProjectToBackend(
         error: conflictData.message || "Phiên bản dự án đã cũ, có bản mới hơn trên máy chủ.",
         source: "api",
         status: 409,
+      };
+    }
+
+    // F02: /save đã chuyển sang bắt buộc đăng nhập. Trả lỗi rõ ràng thay vì
+    // để rơi xuống nhánh fallback khiến UI báo "đã lưu cục bộ" (thành công giả).
+    if (res.status === 401 || res.status === 403) {
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: { code?: string; message?: string };
+      };
+      return {
+        error:
+          body.error?.message ||
+          (res.status === 401
+            ? "Cần đăng nhập để lưu dự án."
+            : "Bạn không có quyền lưu dự án này."),
+        source: "api",
+        status: res.status,
       };
     }
 
