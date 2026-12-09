@@ -144,6 +144,21 @@ public class VideoController {
     private final ExecutorService exportExecutor = Executors.newFixedThreadPool(4);
     private final Map<String, Map<String, Object>> exportJobs = new ConcurrentHashMap<>();
 
+    /**
+     * Chuyển {@link JsonNode} của Jackson 2 sang object Java thuần (Map/List/chuỗi/số).
+     *
+     * <p>Spring Boot 4 serialize HTTP response bằng Jackson 3 ({@code tools.jackson}), nó không
+     * biết kiểu {@code com.fasterxml.jackson.databind.JsonNode}. Trả thẳng JsonNode ra
+     * {@code ResponseEntity} khiến Jackson 3 coi nó như POJO thường và ghi ra 22 getter nội bộ
+     * ({@code array}, {@code bigDecimal}, {@code nodeType}…) thay vì dữ liệu thật.
+     */
+    private static Object toPlainJson(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        return new ObjectMapper().convertValue(node, Object.class);
+    }
+
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository) {
         this(cacheService, configService, r2Service, videoRepository, new VideoCutter(new VideoProps(), configService), new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(new VideoCutter(new VideoProps(), configService), r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
@@ -1841,27 +1856,31 @@ public class VideoController {
             Path projectFile = foundDir.resolve("project.json");
             if (Files.exists(projectFile)) {
                 JsonNode projectNode = objectMapper.readTree(projectFile.toFile());
-                responseData.put("project", projectNode);
+                responseData.put("project", toPlainJson(projectNode));
             }
 
             Path segmentsFile = foundDir.resolve("segments.json");
             if (Files.exists(segmentsFile)) {
                 JsonNode segmentsNode = objectMapper.readTree(segmentsFile.toFile());
-                responseData.put("segments", segmentsNode);
+                responseData.put("segments", toPlainJson(segmentsNode));
             }
 
             Path peaksFile = foundDir.resolve("peaks.json");
             if (Files.exists(peaksFile)) {
                 JsonNode peaksNode = objectMapper.readTree(peaksFile.toFile());
-                responseData.put("peaks", peaksNode);
+                responseData.put("peaks", toPlainJson(peaksNode));
             }
 
             // Tìm transcript tương ứng nếu có
             String videoName = rawVideo;
             if ((videoName == null || videoName.isBlank()) && responseData.containsKey("project")) {
-                JsonNode proj = (JsonNode) responseData.get("project");
-                if (proj.has("video")) {
-                    videoName = proj.get("video").asText();
+                // responseData giờ chứa object Java thuần (xem toPlainJson), không phải JsonNode.
+                Object projRaw = responseData.get("project");
+                if (projRaw instanceof java.util.Map<?, ?> projMap) {
+                    Object v = projMap.get("video");
+                    if (v != null) {
+                        videoName = String.valueOf(v);
+                    }
                 }
             }
 
@@ -1873,7 +1892,7 @@ public class VideoController {
                 }
                 if (Files.exists(transP)) {
                     JsonNode transNode = objectMapper.readTree(transP.toFile());
-                    responseData.put("transcript", transNode);
+                    responseData.put("transcript", toPlainJson(transNode));
                 }
             }
 
@@ -1937,7 +1956,7 @@ public class VideoController {
         if (Files.exists(peaksFile)) {
             try {
                 JsonNode node = objectMapper.readTree(peaksFile.toFile());
-                return ResponseEntity.ok(node);
+                return ResponseEntity.ok(toPlainJson(node));
             } catch (Exception e) {
                 log.warn("Không thể đọc file peaks.json tại {}: {}", peaksFile, e.getMessage());
             }
@@ -1964,7 +1983,7 @@ public class VideoController {
             if (Files.exists(peaksFile)) {
                 try {
                     JsonNode node = objectMapper.readTree(peaksFile.toFile());
-                    return ResponseEntity.ok(node);
+                    return ResponseEntity.ok(toPlainJson(node));
                 } catch (Exception ignored) {}
             }
             return ResponseEntity.ok(result);
