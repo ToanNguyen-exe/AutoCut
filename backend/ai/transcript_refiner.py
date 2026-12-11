@@ -27,7 +27,7 @@ import urllib.request
 from google import genai
 from google.genai import types
 
-from .models import LLMOutput, Sentence, TranscriptOutput
+from .models import LLMOutput, Sentence, TranscriptOutput, Word
 from .prompt_builder import extract_terms_from_outline
 from .config_loader import (
     atomic_write_text,
@@ -38,10 +38,27 @@ from .config_loader import (
     summarize_error,
 )
 from .post_processor import (
+    align_sentences_to_words,
     ensure_sentence_casing_and_punctuation,
+    normalize_word_items,
     split_segment_into_timed_sentences,
 )
 from .whisper_service import format_duration, build_progress_bar
+
+
+def _align_sentences_to_words(
+    texts: List[str],
+    words: Optional[list],
+    fallback_start: Optional[float] = None,
+    fallback_end: Optional[float] = None,
+) -> List[dict]:
+    """Hàm thuần căn chỉnh câu đã tinh chỉnh vào dãy mốc từ Whisper (F23 FR-1b)."""
+    return align_sentences_to_words(
+        texts,
+        words,
+        fallback_start=fallback_start,
+        fallback_end=fallback_end,
+    )
 
 logger = logging.getLogger("AutoCut.AI.Refiner")
 PROJECT_ROOT = resolve_work_dir()
@@ -830,10 +847,32 @@ class TranscriptRefiner:
         return timed_items
 
     @staticmethod
+    def _align_sentences_to_words(
+        texts: List[str],
+        words: Optional[list],
+        fallback_start: Optional[float] = None,
+        fallback_end: Optional[float] = None,
+    ) -> List[dict]:
+        """Căn chỉnh các câu đã tinh chỉnh theo mốc từng từ của Whisper (F23 FR-1b)."""
+        return _align_sentences_to_words(
+            texts,
+            words,
+            fallback_start=fallback_start,
+            fallback_end=fallback_end,
+        )
+
+    @staticmethod
     def _fallback_batch_items(batch: List[Sentence]) -> List[dict]:
         items: List[dict] = []
         for orig_s in batch:
-            items.extend(split_segment_into_timed_sentences(orig_s.start, orig_s.end, orig_s.text))
+            items.extend(
+                split_segment_into_timed_sentences(
+                    orig_s.start,
+                    orig_s.end,
+                    orig_s.text,
+                    words=orig_s.words,
+                )
+            )
         return items
 
     def _generate_for_task(self, prompt: str, task: str):
@@ -1008,9 +1047,20 @@ class TranscriptRefiner:
                         if s_pos <= last_covered_idx:
                             continue
                         orig_s = batch_map[start_id]
-                        extracted_batch_items.extend(
-                            self._interpolate_sentences(orig_s.start, orig_s.end, multi_sents)
-                        )
+                        orig_words = normalize_word_items(orig_s.words)
+                        if orig_words:
+                            extracted_batch_items.extend(
+                                self._align_sentences_to_words(
+                                    multi_sents,
+                                    orig_words,
+                                    fallback_start=orig_s.start,
+                                    fallback_end=orig_s.end,
+                                )
+                            )
+                        else:
+                            extracted_batch_items.extend(
+                                self._interpolate_sentences(orig_s.start, orig_s.end, multi_sents)
+                            )
                         covered_ids.add(start_id)
                         last_covered_idx = s_pos
                     continue
@@ -1030,15 +1080,26 @@ class TranscriptRefiner:
                     s_end = e_obj.end
                     if s_end <= s_start:
                         s_end = round(s_start + 1.0, 2)
-                    split_items = split_segment_into_timed_sentences(s_start, s_end, txt)
+                    span_words: List[dict] = []
+                    for pos in range(s_pos, e_pos + 1):
+                        span_words.extend(normalize_word_items(batch[pos].words))
+                    split_items = split_segment_into_timed_sentences(
+                        s_start,
+                        s_end,
+                        txt,
+                        words=span_words or None,
+                    )
                     if split_items:
                         extracted_batch_items.extend(split_items)
                     else:
-                        extracted_batch_items.append({
-                            "start": round(float(s_start), 2),
-                            "end": round(float(s_end), 2),
-                            "text": ensure_sentence_casing_and_punctuation(txt)
-                        })
+                        item_dict: Dict[str, Any] = {
+                            "start": span_words[0]["start"] if span_words else round(float(s_start), 2),
+                            "end": span_words[-1]["end"] if span_words else round(float(s_end), 2),
+                            "text": ensure_sentence_casing_and_punctuation(txt),
+                        }
+                        if span_words:
+                            item_dict["words"] = span_words
+                        extracted_batch_items.append(item_dict)
                     for pos in range(s_pos, e_pos + 1):
                         covered_ids.add(batch[pos].id)
                     last_covered_idx = e_pos
@@ -1060,11 +1121,15 @@ class TranscriptRefiner:
             missing_batch = [s for s in batch if s.id not in covered_ids]
             if missing_batch:
                 for ms in missing_batch:
-                    extracted_batch_items.append({
-                        "start": round(float(ms.start), 2),
-                        "end": round(float(ms.end), 2),
-                        "text": ensure_sentence_casing_and_punctuation(ms.text)
-                    })
+                    ms_words = normalize_word_items(ms.words)
+                    missing_item: Dict[str, Any] = {
+                        "start": ms_words[0]["start"] if ms_words else round(float(ms.start), 2),
+                        "end": ms_words[-1]["end"] if ms_words else round(float(ms.end), 2),
+                        "text": ensure_sentence_casing_and_punctuation(ms.text),
+                    }
+                    if ms_words:
+                        missing_item["words"] = ms_words
+                    extracted_batch_items.append(missing_item)
                 extracted_batch_items.sort(key=lambda x: x["start"])
             return extracted_batch_items
         return self._fallback_batch_items(batch)
@@ -1090,9 +1155,15 @@ class TranscriptRefiner:
         target_sentences: List[Sentence] = []
         resuming = bool(start_from_id)
 
+        all_input_words: List[dict] = []
+        for s in transcript.sentences:
+            all_input_words.extend(normalize_word_items(s.words))
+
         for s in transcript.sentences:
             if resuming and s.id != start_from_id:
-                prefix_items.extend(split_segment_into_timed_sentences(s.start, s.end, s.text))
+                prefix_items.extend(
+                    split_segment_into_timed_sentences(s.start, s.end, s.text, words=s.words)
+                )
             else:
                 resuming = False
                 target_sentences.append(s)
@@ -1188,19 +1259,35 @@ class TranscriptRefiner:
             )
             sys.stdout.flush()
 
+        # F23 FR-1b: chỉ chạy căn chỉnh toàn cục khi TOÀN BỘ các câu sau refine bị mất words;
+        # nếu đã có câu căn chỉnh chính xác theo từng batch, giữ nguyên để không làm lệch mốc hàng loạt.
+        if all_input_words and refined_items and all(not it.get("words") for it in refined_items):
+            refined_items = self._align_sentences_to_words(
+                [str(it.get("text") or "") for it in refined_items],
+                all_input_words,
+                fallback_start=refined_items[0].get("start", 0.0),
+                fallback_end=refined_items[-1].get("end", transcript.duration),
+            )
+
+        has_any_words = any(bool(it.get("words")) for it in refined_items)
         digit_count = 5 if len(refined_items) > 9999 else 4
         new_sentences: List[Sentence] = []
         for idx, item in enumerate(refined_items, start=1):
+            raw_words = item.get("words")
+            word_models = [Word(**w) if isinstance(w, dict) else w for w in raw_words] if raw_words else None
             new_sentences.append(
                 Sentence(
                     id=f"S{idx:0{digit_count}d}",
                     start=item["start"],
                     end=item["end"],
-                    text=item["text"]
+                    text=item["text"],
+                    words=word_models,
+                    approximate=True if not word_models else None,
                 )
             )
 
         transcript.sentences = new_sentences
+        transcript.approximate = True if (new_sentences and not has_any_words) else None
         # Giải phóng danh sách câu tạm khi transcript lớn (mỗi câu là object Pydantic)
         if len(new_sentences) > 200:
             gc.collect()

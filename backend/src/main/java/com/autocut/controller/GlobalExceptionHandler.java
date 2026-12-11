@@ -1,6 +1,7 @@
 package com.autocut.controller;
 
 import com.autocut.auth.AuthException;
+import com.autocut.subtitle.SubtitleException;
 import com.autocut.video.PathOutsideRootException;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -25,6 +26,19 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(AuthException.class)
     public ResponseEntity<Map<String, Object>> handleAuthException(AuthException ex) {
         return ResponseEntity.status(ex.getStatus()).body(Map.of(
+                "error", Map.of(
+                        "code", ex.getCode(),
+                        "message", ex.getMessage(),
+                        "details", ex.getDetails()
+                )
+        ));
+    }
+
+    @ExceptionHandler(SubtitleException.class)
+    public ResponseEntity<Map<String, Object>> handleSubtitleException(SubtitleException ex) {
+        return ResponseEntity.status(ex.getStatus()).body(Map.of(
+                "code", ex.getCode(),
+                "message", ex.getMessage(),
                 "error", Map.of(
                         "code", ex.getCode(),
                         "message", ex.getMessage(),

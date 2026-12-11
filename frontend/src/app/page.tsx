@@ -8,6 +8,7 @@ import { SegmentsData, Segment, Sentence, TranscriptData, User, JoinedVideoClip 
 import { ensureAuthenticated, getCurrentUser } from "@/lib/auth";
 import {
   fetchConfig,
+  fetchVideoSubtitles,
   submitRenderSegments,
   checkCache,
   fetchBackendVideos,
@@ -60,7 +61,19 @@ import {
   ProgressModalMode,
   ProgressStep,
 } from "@/components/ExportProgressModal";
-import { RenderedClipItem } from "@/lib/api";
+import { RenderedClipItem, RenderWarningItem } from "@/lib/api";
+import {
+  DEFAULT_SUBTITLE_EXPORT_OPTIONS,
+  SubtitleExportOptions,
+  SubtitleFormat,
+  buildCuesFromSentences,
+  buildSubtitleDownloadFilename,
+  formatCuesToSrt,
+  formatCuesToVtt,
+  mergeRenderWarnings,
+  shiftSentenceTimestamps,
+  triggerTextFileDownload,
+} from "@/lib/subtitles";
 import { VideoLibraryItem } from "@/types";
 import {
   getLibraryVideos,
@@ -330,9 +343,14 @@ export default function Home() {
   const [renderedClips, setRenderedClips] = useState<RenderedClipItem[]>([]);
   const [renderedOutputDir, setRenderedOutputDir] = useState<string>("");
   const [totalRenderedCount, setTotalRenderedCount] = useState<number>(0);
+  const [renderWarnings, setRenderWarnings] = useState<RenderWarningItem[]>([]);
   const [checkedTimelineIds, setCheckedTimelineIds] = useState<string[]>([]);
   const [isSelectingExportSegments, setIsSelectingExportSegments] = useState<boolean>(false);
-  const pendingExportRef = useRef<{ segments: Segment[]; format: "separate" | "merged" } | null>(null);
+  const pendingExportRef = useRef<{
+    segments: Segment[];
+    format: "separate" | "merged";
+    subtitleOptions?: SubtitleExportOptions;
+  } | null>(null);
 
   const handleToggleMute = useCallback(() => {
     setIsMuted((prev) => !prev);
@@ -833,6 +851,7 @@ export default function Home() {
         videoUrl: String(externalVideoUrl || (data as unknown as Record<string, unknown>).videoUrl || ""),
         duration: totalDur,
         segments: data.segments,
+        transcript: transcript?.sentences?.length ? transcript : undefined,
         mode: data.mode,
         reviewed: data.reviewed,
       };
@@ -888,7 +907,7 @@ export default function Home() {
     } finally {
       setIsSaving(false);
     }
-  }, [currentUser, currentVideoId, currentVideoVersion, data, externalVideoUrl, isSaving, showToast]);
+  }, [currentUser, currentVideoId, currentVideoVersion, data, externalVideoUrl, isSaving, showToast, transcript]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -933,6 +952,7 @@ export default function Home() {
     pendingExportRef.current = null;
     const targetSegments = exportPlan?.segments?.length ? exportPlan.segments : data.segments;
     const exportFormat = exportPlan?.format ?? "separate";
+    const subtitleOptions = exportPlan?.subtitleOptions ?? DEFAULT_SUBTITLE_EXPORT_OPTIONS;
 
     if (targetSegments.length === 0) {
       showToast("info", "Chưa có phân đoạn nào để xuất!");
@@ -948,6 +968,7 @@ export default function Home() {
     setRenderedClips([]);
     setRenderedOutputDir("");
     setTotalRenderedCount(0);
+    setRenderWarnings([]);
     setProgressActionText(`Đang chuẩn bị cắt ${targetSegments.length} phân đoạn đã chọn...`);
 
     const initialSteps: ProgressStep[] = [
@@ -957,6 +978,8 @@ export default function Home() {
         description:
           exportFormat === "merged"
             ? "Cắt chính xác từng đoạn và ghép thành 1 video MP4 duy nhất."
+            : subtitleOptions.burnSubtitles
+            ? "Ghi cứng phụ đề tiếng Việt vào khung hình bằng FFmpeg (re-encode)."
             : "Ưu tiên Stream Copy (-c copy) để cắt siêu tốc từng đoạn, chỉ xử lý các đoạn đã chọn.",
         status: "running",
       },
@@ -1094,6 +1117,13 @@ export default function Home() {
             videoUrl: topSynced?.cloudUrl || externalVideoUrl || undefined,
             autoConcat: false,
             reviewed: true,
+            burnSubtitles: subtitleOptions.burnSubtitles,
+            subtitleStyle: subtitleOptions.subtitleStyle,
+            exportSoftSubtitles: subtitleOptions.exportSoftSubtitles,
+            transcript:
+              (subtitleOptions.burnSubtitles || subtitleOptions.exportSoftSubtitles) && transcript
+                ? transcript
+                : undefined,
             segments: [enrichedSeg],
           });
 
@@ -1119,6 +1149,9 @@ export default function Home() {
           }
           if (result.outputDirectory) {
             setRenderedOutputDir(result.outputDirectory);
+          }
+          if (result.warnings && result.warnings.length > 0) {
+            setRenderWarnings((prev) => mergeRenderWarnings(prev, result.warnings || []));
           }
           setProgressActionText(
             `Đã xong ${completedCount}/${mappedAll.length} phân đoạn...`
@@ -1176,21 +1209,67 @@ export default function Home() {
     setRenderedClips([]);
     setRenderedOutputDir("");
     setTotalRenderedCount(0);
+    setRenderWarnings([]);
     setIsProgressModalOpen(true);
   };
 
   const handleStartSelectedExport = (
     selectedIds: string[],
-    exportFormat: "separate" | "merged"
+    exportFormat: "separate" | "merged",
+    subtitleOptions: SubtitleExportOptions = DEFAULT_SUBTITLE_EXPORT_OPTIONS
   ) => {
     const chosen = getCheckedSegmentsInOrder(data.segments, selectedIds);
     if (chosen.length === 0) {
       showToast("info", "Vui lòng chọn ít nhất 1 phân đoạn để Export!");
       return;
     }
-    pendingExportRef.current = { segments: chosen, format: exportFormat };
+    pendingExportRef.current = { segments: chosen, format: exportFormat, subtitleOptions };
     setIsSelectingExportSegments(false);
     void handleRender();
+  };
+
+  const hasSubtitleTranscript = Boolean(
+    (transcript?.sentences && transcript.sentences.length > 0) ||
+      (data.videoId && data.mode !== "raw")
+  );
+
+  const handleDownloadSubtitles = async (format: SubtitleFormat) => {
+    const hasLocalTranscript = Boolean(transcript?.sentences && transcript.sentences.length > 0);
+    if (!hasSubtitleTranscript && !hasLocalTranscript) {
+      showToast("info", "Chưa có dữ liệu transcript để xuất phụ đề. Hãy chạy Phân tích AI trước.");
+      return;
+    }
+
+    let content = "";
+    let apiStatus: number | undefined;
+    if (data.videoId && data.mode !== "raw") {
+      const apiRes = await fetchVideoSubtitles(data.videoId, format);
+      apiStatus = apiRes.status;
+      if (apiRes.source === "api" && apiRes.data && apiRes.data.trim()) {
+        content = apiRes.data;
+      }
+    }
+
+    if (!content && hasLocalTranscript && transcript) {
+      const built = buildCuesFromSentences(transcript.sentences);
+      content = format === "vtt" ? formatCuesToVtt(built.cues) : formatCuesToSrt(built.cues);
+    }
+
+    if (!content) {
+      showToast(
+        "error",
+        apiStatus === 404
+          ? "Video chưa có transcript để tạo phụ đề. Hãy chạy Phân tích AI trước."
+          : "Không tạo được nội dung phụ đề từ transcript hiện tại."
+      );
+      return;
+    }
+
+    const fileName = buildSubtitleDownloadFilename(data.video || data.lesson, format);
+    const mimeType =
+      format === "vtt" ? "text/vtt;charset=utf-8" : "application/x-subrip;charset=utf-8";
+    triggerTextFileDownload(content, fileName, mimeType);
+    showToast("success", `Đã tải tệp phụ đề ${fileName}`);
   };
 
   const handleMergeSelectedClips = (selectedSegments: Segment[]): boolean => {
@@ -1996,12 +2075,9 @@ export default function Home() {
 
       if (appendTranscript?.sentences && appendTranscript.sentences.length > 0) {
         const existingCount = transcript?.sentences?.length || 0;
-        const shifted = appendTranscript.sentences.map((sent, idx) => ({
-          ...sent,
-          id: `S${String(existingCount + idx + 1).padStart(4, "0")}`,
-          start: Number((offset + sent.start).toFixed(1)),
-          end: Number((offset + sent.end).toFixed(1)),
-        }));
+        const shifted = appendTranscript.sentences.map((sent, idx) =>
+          shiftSentenceTimestamps(sent, offset, `S${String(existingCount + idx + 1).padStart(4, "0")}`)
+        );
 
         setTranscript((prev) => ({
           video: combinedVideo,
@@ -2043,12 +2119,9 @@ export default function Home() {
                   const baseSentences = (prev?.sentences || []).filter(
                     (s) => s.start < offset || s.start >= offset + appendDuration
                   );
-                  const shifted = fetchedSentences.map((sent, idx) => ({
-                    ...sent,
-                    id: `S${String(baseSentences.length + idx + 1).padStart(4, "0")}`,
-                    start: Number((offset + sent.start).toFixed(1)),
-                    end: Number((offset + sent.end).toFixed(1)),
-                  }));
+                  const shifted = fetchedSentences.map((sent, idx) =>
+                    shiftSentenceTimestamps(sent, offset, `S${String(baseSentences.length + idx + 1).padStart(4, "0")}`)
+                  );
                   return {
                     video: combinedVideo,
                     duration: Number((offset + appendDuration).toFixed(1)),
@@ -2320,6 +2393,8 @@ export default function Home() {
         onThemeColorChange={handleThemeColorChange}
         onRefreshFromBackend={handleRefreshFromBackend}
         onExport={handleExportJson}
+        hasTranscript={hasSubtitleTranscript}
+        onDownloadSubtitles={handleDownloadSubtitles}
         onSave={handleSaveProject}
         onRender={handleOpenExport}
         onOpenAddVideo={() => setIsAddVideoOpen(true)}
@@ -2368,6 +2443,8 @@ export default function Home() {
               currentTime={currentTime}
               totalDuration={totalDuration}
               videoTitle={data.video}
+              videoId={data.videoId}
+              transcript={transcript}
               externalVideoUrl={externalVideoUrl}
               joinedVideos={joinedVideos}
               isPlaying={isPlaying}
@@ -2563,6 +2640,8 @@ export default function Home() {
         steps={progressModalMode === "render" ? progressSteps : analysisProgressCtrl.steps}
         error={progressModalMode === "render" ? progressError : analysisProgressCtrl.error}
         renderedClips={renderedClips}
+        warnings={renderWarnings}
+        hasTranscript={hasSubtitleTranscript}
         outputDirectory={renderedOutputDir}
         totalRendered={totalRenderedCount}
         segments={data.segments}
@@ -2582,6 +2661,7 @@ export default function Home() {
             setRenderedClips([]);
             setRenderedOutputDir("");
             setTotalRenderedCount(0);
+            setRenderWarnings([]);
           }
           setIsProgressModalOpen(false);
           setIsSelectingExportSegments(false);

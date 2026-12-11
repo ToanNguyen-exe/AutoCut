@@ -106,20 +106,24 @@ public class CutJobHandler implements JobHandler {
             log.info("Job {} nhận yêu cầu huỷ — dừng sau {} clip", ctx.getJobId(), clips.size());
             return resultJson(CutJobStatus.FAILED, clips,
                     "Đã huỷ theo yêu cầu sau " + clips.size() + "/" + total + " clip",
-                    CANCELLED);
+                    CANCELLED, outcome.warnings());
         }
 
         ctx.updateProgress(100, "Đã cắt xong " + clips.size() + " clip");
         return resultJson(CutJobStatus.COMPLETED, clips,
-                "Hoàn tất " + clips.size() + "/" + total + " clip", null);
+                "Hoàn tất " + clips.size() + "/" + total + " clip", null, outcome.warnings());
     }
 
-    private String resultJson(CutJobStatus status, List<CutClipInfo> clips, String message, String error)
+    private String resultJson(CutJobStatus status, List<CutClipInfo> clips, String message, String error,
+                              List<Map<String, Object>> warnings)
             throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("status", status.name());
         body.put("message", message);
         body.put("clips", clips);
+        if (warnings != null && !warnings.isEmpty()) {
+            body.put("warnings", warnings);
+        }
         if (error != null) {
             body.put("error", error);
         }

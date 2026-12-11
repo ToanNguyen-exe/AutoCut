@@ -19,6 +19,9 @@ public interface VideoRepository extends JpaRepository<VideoEntity, Long> {
      */
     List<VideoEntity> findAllBySha256Hash(String sha256Hash);
 
+    /** Tra các video theo tên tệp để đối chiếu quyền xem khi fallback phụ đề (F02/F23). */
+    List<VideoEntity> findAllByFileName(String fileName);
+
     /**
      * Video mồ côi — chưa có chủ. F02 FR-8 dùng để gán cho Admin ở bước khởi động.
      *

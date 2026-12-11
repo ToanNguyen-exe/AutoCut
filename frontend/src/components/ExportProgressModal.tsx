@@ -13,17 +13,24 @@ import {
   FileJson,
   Loader2,
   Check,
+  Subtitles,
 } from "lucide-react";
 import { Segment } from "@/types";
 import { formatTime } from "@/lib/utils";
 import { formatDisplayPercent } from "@/lib/analysisProgress";
 import {
   RenderedClipItem,
+  RenderWarningItem,
   resolveProtectedDownloadClipUrl,
   resolveProtectedDownloadZipUrl,
   resolveProtectedDownloadSelectedZipUrl,
   triggerBrowserDownload,
 } from "@/lib/api";
+import {
+  DEFAULT_SUBTITLE_EXPORT_OPTIONS,
+  SubtitleExportOptions,
+  SubtitleStyle,
+} from "@/lib/subtitles";
 
 export type ProgressModalMode = "render" | "analyze";
 
@@ -45,13 +52,19 @@ interface ExportProgressModalProps {
   steps: ProgressStep[];
   error?: string | null;
   renderedClips?: RenderedClipItem[];
+  warnings?: RenderWarningItem[];
+  hasTranscript?: boolean;
   previewUrl?: string;
   previewLabel?: string;
   outputDirectory?: string;
   totalRendered?: number;
   segments?: Segment[];
   isSelectingSegments?: boolean;
-  onStartSelectedExport?: (selectedIds: string[], exportFormat: "separate" | "merged") => void;
+  onStartSelectedExport?: (
+    selectedIds: string[],
+    exportFormat: "separate" | "merged",
+    subtitleOptions: SubtitleExportOptions
+  ) => void;
   onClose: () => void;
   onExportJson?: () => void;
   onCancel?: () => void;
@@ -68,6 +81,8 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
   steps,
   error,
   renderedClips = [],
+  warnings = [],
+  hasTranscript = false,
   previewUrl,
   previewLabel,
   outputDirectory,
@@ -81,6 +96,15 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
   const [copiedPath, setCopiedPath] = useState(false);
   const [selectedIdsForExport, setSelectedIdsForExport] = useState<string[]>([]);
   const [exportFormat, setExportFormat] = useState<"separate" | "merged">("separate");
+  const [burnSubtitles, setBurnSubtitles] = useState<boolean>(
+    DEFAULT_SUBTITLE_EXPORT_OPTIONS.burnSubtitles
+  );
+  const [subtitleStyle, setSubtitleStyle] = useState<SubtitleStyle>(
+    DEFAULT_SUBTITLE_EXPORT_OPTIONS.subtitleStyle
+  );
+  const [exportSoftSubtitles, setExportSoftSubtitles] = useState<boolean>(
+    DEFAULT_SUBTITLE_EXPORT_OPTIONS.exportSoftSubtitles
+  );
   const [downloadSelectedPaths, setDownloadSelectedPaths] = useState<string[]>([]);
   const [downloadError, setDownloadError] = useState<string | null>(null);
   const seenClipPathsRef = useRef<Set<string>>(new Set());
@@ -89,8 +113,12 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
     if (isOpen && isSelectingSegments) {
       setSelectedIdsForExport(segments.map((s) => s.id));
       setExportFormat("separate");
+      if (!hasTranscript) {
+        setBurnSubtitles(false);
+        setExportSoftSubtitles(false);
+      }
     }
-  }, [isOpen, isSelectingSegments, segments]);
+  }, [isOpen, isSelectingSegments, segments, hasTranscript]);
 
   useEffect(() => {
     if (renderedClips.length === 0) {
@@ -123,6 +151,9 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
   const isCompleted = !isRunning && !error && progressPercent >= 100;
   const isFailed = !isRunning && !!error;
   const isPickerActive = mode === "render" && isSelectingSegments;
+  const effectiveExportFormat: "separate" | "merged" =
+    selectedIdsForExport.length < 2 ? "separate" : exportFormat;
+  const canApplySubtitles = hasTranscript && effectiveExportFormat !== "merged";
 
   const toggleSegmentForExport = (id: string) => {
     setSelectedIdsForExport((prev) =>
@@ -313,6 +344,91 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
                 </div>
               )}
 
+              {/* Tùy chọn phụ đề từ transcript (F23 FR-6 & FR-8) */}
+              <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/80 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                    <Subtitles className="w-4 h-4 text-indigo-600" />
+                    <span>Phụ đề từ transcript</span>
+                  </div>
+                  {!hasTranscript ? (
+                    <span className="text-[11px] font-medium text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-lg">
+                      Cần phân tích AI / có transcript trước
+                    </span>
+                  ) : effectiveExportFormat === "merged" ? (
+                    <span className="text-[11px] font-medium text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-lg">
+                      Chỉ áp dụng khi xuất từng clip rời
+                    </span>
+                  ) : null}
+                </div>
+
+                <label
+                  className={`flex items-start gap-2.5 text-xs ${
+                    canApplySubtitles ? "cursor-pointer text-slate-700" : "cursor-not-allowed text-slate-400"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={canApplySubtitles && burnSubtitles}
+                    disabled={!canApplySubtitles}
+                    onChange={(e) => setBurnSubtitles(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>
+                    <strong className="font-semibold">Ghi cứng phụ đề vào video</strong>
+                    <span className="block text-[11px] text-slate-500">
+                      Chèn trực tiếp chữ tiếng Việt vào khung hình bằng FFmpeg (tự động re-encode từng clip).
+                    </span>
+                  </span>
+                </label>
+
+                {canApplySubtitles && burnSubtitles && (
+                  <div className="pl-6 flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-semibold text-slate-600 mr-1">Kiểu chữ:</span>
+                    {(
+                      [
+                        { id: "default", label: "Mặc định" },
+                        { id: "large", label: "Chữ lớn" },
+                        { id: "boxed", label: "Nền hộp tối" },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        onClick={() => setSubtitleStyle(opt.id)}
+                        className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                          subtitleStyle === opt.id
+                            ? "bg-indigo-600 text-white border-indigo-600"
+                            : "bg-white text-slate-700 border-slate-200 hover:bg-slate-100"
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                <label
+                  className={`flex items-start gap-2.5 text-xs ${
+                    canApplySubtitles ? "cursor-pointer text-slate-700" : "cursor-not-allowed text-slate-400"
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={canApplySubtitles && exportSoftSubtitles}
+                    disabled={!canApplySubtitles}
+                    onChange={(e) => setExportSoftSubtitles(e.target.checked)}
+                    className="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500"
+                  />
+                  <span>
+                    <strong className="font-semibold">Xuất kèm tệp phụ đề (.srt)</strong>
+                    <span className="block text-[11px] text-slate-500">
+                      Tạo tệp .srt cạnh từng clip .mp4 và tự động đóng gói chung vào file ZIP.
+                    </span>
+                  </span>
+                </label>
+              </div>
+
               <div className="text-xs text-slate-500 font-medium">
                 Đã chọn <strong className="text-indigo-700">{selectedIdsForExport.length}/{segments.length}</strong> đoạn • Tổng thời lượng cần cắt:{" "}
                 <strong className="font-mono text-slate-800">{formatTime(selectedDurationSum)}</strong>
@@ -494,6 +610,15 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
                 )}
               </div>
 
+              {/* Cảnh báo tốc độ đọc phụ đề (F23 SUBTITLE_FAST_CUES) */}
+              {warnings.length > 0 && (
+                <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs font-medium text-amber-800 space-y-1">
+                  {warnings.map((w, idx) => (
+                    <p key={`${w.code}_${idx}`}>⚠ {w.message}</p>
+                  ))}
+                </div>
+              )}
+
               {/* Lỗi khi tạo vé tải xuống */}
               {downloadError && (
                 <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-xs font-semibold text-amber-800">
@@ -553,30 +678,59 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={async () => {
-                          const downloadUrl = await resolveProtectedDownloadClipUrl(
-                            clip.path || clip.file,
-                            lessonTitle || videoTitle
-                          );
-                          // Không bao giờ điều hướng khi thiếu vé: nếu không có vé, backend sẽ trả
-                          // 401 AUTH_REQUIRED và người dùng chỉ thấy JSON lỗi trong tab mới.
-                          if (!downloadUrl) {
-                            setDownloadError(
-                              "Không tạo được vé tải xuống. Phiên đăng nhập có thể đã hết hạn — hãy đăng nhập lại rồi thử lại."
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {clip.subtitlePath && (
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const srtUrl = await resolveProtectedDownloadClipUrl(
+                                clip.subtitlePath || clip.subtitleFile || "",
+                                lessonTitle || videoTitle
+                              );
+                              if (!srtUrl) {
+                                setDownloadError(
+                                  "Không tạo được vé tải tệp phụ đề .srt. Hãy đăng nhập lại rồi thử lại."
+                                );
+                                return;
+                              }
+                              setDownloadError(null);
+                              triggerBrowserDownload(
+                                srtUrl,
+                                clip.subtitleFile || "subtitle.srt"
+                              );
+                            }}
+                            className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-emerald-50 hover:bg-emerald-100 text-emerald-700 text-xs font-bold border border-emerald-200 transition shrink-0 cursor-pointer"
+                            title="Tải tệp phụ đề .srt kèm clip này"
+                          >
+                            <Subtitles className="w-3.5 h-3.5" />
+                            <span>.srt</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            const downloadUrl = await resolveProtectedDownloadClipUrl(
+                              clip.path || clip.file,
+                              lessonTitle || videoTitle
                             );
-                            return;
-                          }
-                          setDownloadError(null);
-                          triggerBrowserDownload(downloadUrl, clip.file || "clip.mp4");
-                        }}
-                        className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-indigo-50 text-indigo-700 text-xs font-bold border border-slate-200 hover:border-indigo-300 shadow-2xs transition shrink-0 cursor-pointer"
-                        title="Tải file clip này về máy tính"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Tải về</span>
-                      </button>
+                            // Không bao giờ điều hướng khi thiếu vé: nếu không có vé, backend sẽ trả
+                            // 401 AUTH_REQUIRED và người dùng chỉ thấy JSON lỗi trong tab mới.
+                            if (!downloadUrl) {
+                              setDownloadError(
+                                "Không tạo được vé tải xuống. Phiên đăng nhập có thể đã hết hạn — hãy đăng nhập lại rồi thử lại."
+                              );
+                              return;
+                            }
+                            setDownloadError(null);
+                            triggerBrowserDownload(downloadUrl, clip.file || "clip.mp4");
+                          }}
+                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white hover:bg-indigo-50 text-indigo-700 text-xs font-bold border border-slate-200 hover:border-indigo-300 shadow-2xs transition shrink-0 cursor-pointer"
+                          title="Tải file clip này về máy tính"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          <span>Tải về</span>
+                        </button>
+                      </div>
                     </div>
                   );})}
                 </div>
@@ -639,7 +793,12 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
                   onClick={() =>
                     onStartSelectedExport?.(
                       selectedIdsForExport,
-                      selectedIdsForExport.length < 2 ? "separate" : exportFormat
+                      effectiveExportFormat,
+                      {
+                        burnSubtitles: canApplySubtitles && burnSubtitles,
+                        subtitleStyle,
+                        exportSoftSubtitles: canApplySubtitles && exportSoftSubtitles,
+                      }
                     )
                   }
                   className={`flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-bold shadow-xs transition ${

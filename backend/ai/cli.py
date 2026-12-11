@@ -389,6 +389,7 @@ def _find_matching_transcript_or_video(
 
     # 1. Kiểm tra xem đã có transcript THẬT SỰ (nếu không bật cờ --force bắt buộc bóc băng lại)
     if not force:
+        dedicated_fallback: Optional[TranscriptOutput] = None
         dedicated_file = get_dedicated_transcript_path(clean_vname)
         if dedicated_file.exists():
             try:
@@ -398,17 +399,13 @@ def _find_matching_transcript_or_video(
                     t_obj = TranscriptOutput.model_validate(data)
                     processed = post_process_transcript(t_obj)
                     processed.video = clean_vname
-                    return processed
-            except Exception:
-                pass
+                    if any(s.words for s in processed.sentences):
+                        return processed
+                    dedicated_fallback = processed
+            except Exception as err:
+                logger.warning("[CLI] Khong doc duoc transcript %s: %s", dedicated_file.name, err)
 
-        # 2. Transcript có sẵn trong cache: ưu tiên hash do backend truyền, nếu
-        #    không có thì dò theo tên video ghi bên trong tệp.
-        #
-        #    Vì sao cần nhánh theo tên: backend chỉ truyền --hash khi biết hash
-        #    (video tải lên). Với video phát từ R2, hash rỗng nên trước đây
-        #    pipeline bỏ qua cache và bóc băng lại từ đầu — một video 2 giờ phải
-        #    chạy Whisper lại toàn bộ, trên CPU là hàng giờ.
+        # 2. Transcript có sẵn trong cache (có thể lưu đủ words theo F23 FR-1b #4)
         cache_candidates = []
         if file_hash:
             cache_candidates.append(cache_dir / f"{file_hash}_transcript.json")
@@ -428,8 +425,11 @@ def _find_matching_transcript_or_video(
                     save_to_dedicated_transcripts_folder(processed, clean_vname)
                     logger.info(f"[CLI] Dung transcript co san trong cache: {candidate_cache.name}")
                     return processed
-            except Exception:
-                pass
+            except Exception as err:
+                logger.warning("[CLI] Khong doc duoc cache transcript %s: %s", candidate_cache.name, err)
+
+        if dedicated_fallback is not None:
+            return dedicated_fallback
 
     # 3. Ưu tiên kiểm tra file video vật lý trong uploads/ để chạy Groq Whisper / Whisper thật
     video_candidates = []
@@ -588,9 +588,12 @@ def _find_matching_transcript_or_video(
             c_file = cache_dir / f"{v_hash}_transcript.json"
             res.video = clean_vname
             try:
-                atomic_write_text(c_file, res.model_dump_json(indent=2, exclude_none=True))
-            except Exception:
-                pass
+                atomic_write_text(
+                    c_file,
+                    res.model_dump_json(indent=2, exclude_none=True, include_words=True),
+                )
+            except Exception as cache_err:
+                logger.warning("[CLI] Khong luu duoc cache transcript %s: %s", c_file.name, cache_err)
 
             # Xuất ra đúng 1 file transcript duy nhất cho video: transcripts/<clean_vname>_transcript.json
             save_to_dedicated_transcripts_folder(res, clean_vname)
@@ -913,7 +916,7 @@ def _run_backend_analysis_body(
         "status": "SUCCESS",
         "mode": "analyzed",
         "segmentsData": segments_data,
-        "transcript": transcript.model_dump(exclude_none=True),
+        "transcript": transcript.model_dump(exclude_none=True, include_words=True),
     }
 
     out_p = Path(output_path)

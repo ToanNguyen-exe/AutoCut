@@ -12,6 +12,7 @@ public enum ErrorCode {
     INVALID_DURATION("Thời lượng video không hợp lệ (duration <= 0)"),
     INVALID_TIME_RANGE("Mốc thời gian cắt không hợp lệ (start >= end hoặc start < 0)"),
     CUT_FAILED("Cắt video thất bại"),
+    FFMPEG_NO_LIBASS("FFmpeg chưa hỗ trợ libass (bộ lọc subtitles) để ghi cứng phụ đề"),
     TIMEOUT("Tiến trình chạy quá thời gian chờ cho phép (timeout)"),
     PROCESS_EXECUTION_FAILED("Không thể khởi chạy công cụ ffmpeg/ffprobe"),
     JSON_PARSE_ERROR("Không thể giải mã cấu trúc JSON từ ffprobe"),

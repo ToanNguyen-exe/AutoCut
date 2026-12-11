@@ -16,11 +16,12 @@ import subprocess
 from pathlib import Path
 from typing import Optional, Dict, Any, List
 
-from .models import TranscriptOutput, Sentence
+from .models import TranscriptOutput, Sentence, Word
 from .config_loader import atomic_write_text, default_ai_config, log_ai_api_error, resolve_work_dir
 from .post_processor import (
     clean_hallucination_and_artifacts,
     correct_domain_terminology,
+    normalize_word_items,
     sanitize_transcript_stem,
 )
 from .prompt_builder import build_initial_prompt
@@ -134,6 +135,7 @@ def call_groq_whisper_api(
     language: str = "vi",
     prompt: Optional[str] = None,
     api_url: Optional[str] = None,
+    request_word_timestamps: bool = True,
 ) -> Dict[str, Any]:
     """
     Gửi file âm thanh đến Groq Whisper API qua multipart/form-data.
@@ -163,6 +165,9 @@ def call_groq_whisper_api(
 
         add_field("model", model)
         add_field("response_format", "verbose_json")
+        if request_word_timestamps:
+            add_field("timestamp_granularities[]", "segment")
+            add_field("timestamp_granularities[]", "word")
         if language:
             add_field("language", language)
         if prompt:
@@ -190,6 +195,18 @@ def call_groq_whisper_api(
                 return json.loads(data)
         except urllib.error.HTTPError as http_err:
             err_body = http_err.read().decode("utf-8", errors="ignore")
+            # F23 §6.4: nếu endpoint Groq/proxy không hỗ trợ timestamp_granularities[], thử lại không có tham số này (FR-3).
+            if request_word_timestamps and http_err.code == 400 and "timestamp_granularities" in err_body.lower():
+                logger.warning("[GROQ] API khong ho tro timestamp_granularities[]=word, thu lai khong co moc tu.")
+                return call_groq_whisper_api(
+                    audio_path=audio_path,
+                    api_key=api_key,
+                    model=model,
+                    language=language,
+                    prompt=prompt,
+                    api_url=api_url,
+                    request_word_timestamps=False,
+                )
             wrapped = RuntimeError(f"Groq API tra ve loi {http_err.code}: {err_body}")
             log_ai_api_error(logger, "GROQ", model, wrapped, is_fatal=True)
             raise wrapped
@@ -263,6 +280,7 @@ def transcribe_audio_in_chunks(
 
     CACHE_DIR.mkdir(parents=True, exist_ok=True)
     all_segments: List[Dict[str, Any]] = []
+    all_words: List[Dict[str, Any]] = []
     chunk_idx = 0
     start_sec = 0.0
     eff_overlap = max(0.0, min(overlap_sec, chunk_len_sec * 0.25))
@@ -324,6 +342,7 @@ def transcribe_audio_in_chunks(
                 language=language,
                 prompt=prompt,
             )
+            chunk_prev_end = float(all_segments[-1].get("end") or 0.0) if all_segments else 0.0
             for seg in chunk_res.get("segments", []):
                 abs_start = round(float(seg.get("start") or 0.0) + chunk_start, 2)
                 abs_end = round(float(seg.get("end") or 0.0) + chunk_start, 2)
@@ -341,7 +360,27 @@ def transcribe_audio_in_chunks(
                 seg_copy = dict(seg)
                 seg_copy["start"] = abs_start
                 seg_copy["end"] = abs_end
+                if isinstance(seg.get("words"), list):
+                    shifted_seg_words = []
+                    for w in seg["words"]:
+                        w_text = str(w.get("word") or "").strip()
+                        if not w_text:
+                            continue
+                        ws = round(float(w.get("start") or 0.0) + chunk_start, 3)
+                        we = round(max(float(w.get("end") or 0.0) + chunk_start, ws), 3)
+                        shifted_seg_words.append({"word": w_text, "start": ws, "end": we})
+                    seg_copy["words"] = shifted_seg_words
                 all_segments.append(seg_copy)
+
+            for w in chunk_res.get("words", []) or []:
+                w_text = str(w.get("word") or "").strip()
+                if not w_text:
+                    continue
+                ws = round(float(w.get("start") or 0.0) + chunk_start, 3)
+                we = round(max(float(w.get("end") or 0.0) + chunk_start, ws), 3)
+                if chunk_idx > 0 and ((ws + we) * 0.5) <= chunk_prev_end:
+                    continue
+                all_words.append({"word": w_text, "start": ws, "end": we})
             del chunk_res
         finally:
             if chunk_file.exists():
@@ -361,6 +400,7 @@ def transcribe_audio_in_chunks(
 
     return {
         "segments": all_segments,
+        "words": all_words,
         "duration": total_duration,
         "text": " ".join(s.get("text", "") for s in all_segments)
     }
@@ -456,6 +496,7 @@ def transcribe_with_groq(
                     pass
 
     raw_segments = api_res.get("segments", [])
+    top_words = normalize_word_items(api_res.get("words"))
     total_duration = float(api_res.get("duration") or 0.0)
 
     # 2. Xử lý và trích xuất TOÀN BỘ câu thực tế từ Groq Whisper (không dùng dữ liệu cứng)
@@ -465,6 +506,8 @@ def transcribe_with_groq(
 
     sentences: List[Sentence] = []
     idx = 1
+    word_cursor = 0
+    has_any_words = False
 
     for seg in raw_segments:
         raw_text = str(seg.get("text") or "").strip()
@@ -477,17 +520,41 @@ def transcribe_with_groq(
         if not cleaned_text or len(cleaned_text) < 2:
             continue
 
-        s_start = round(float(seg.get("start") or 0.0), 2)
-        s_end = round(float(seg.get("end") or (s_start + 1.0)), 2)
+        s_start = round(float(seg.get("start") or 0.0), 3)
+        s_end = round(float(seg.get("end") or (s_start + 1.0)), 3)
         if s_end <= s_start:
-            s_end = round(s_start + 1.0, 2)
+            s_end = round(s_start + 1.0, 3)
+
+        seg_words_raw = normalize_word_items(seg.get("words"))
+        if not seg_words_raw and top_words:
+            # Gắn đơn điệu các từ nằm trong khoảng [s_start, s_end] của segment hiện tại
+            while word_cursor < len(top_words) and top_words[word_cursor]["end"] < s_start - 0.05:
+                word_cursor += 1
+            seg_words_slice: List[dict] = []
+            scan = word_cursor
+            while scan < len(top_words):
+                w = top_words[scan]
+                w_mid = (w["start"] + w["end"]) * 0.5
+                if w_mid <= s_end + 0.05:
+                    seg_words_slice.append(w)
+                    scan += 1
+                else:
+                    break
+            word_cursor = scan
+            seg_words_raw = seg_words_slice
+
+        word_models = [Word(**w) for w in seg_words_raw] if seg_words_raw else None
+        if word_models:
+            has_any_words = True
 
         sentences.append(
             Sentence(
                 id=f"S{idx:04d}",
                 start=s_start,
                 end=s_end,
-                text=cleaned_text
+                text=cleaned_text,
+                words=word_models,
+                approximate=True if not word_models else None,
             )
         )
         idx += 1
@@ -501,14 +568,16 @@ def transcribe_with_groq(
                 id="S0001",
                 start=0.0,
                 end=round(total_duration, 2),
-                text=f"Âm thanh nền / Nhạc cụ (Không phát hiện lời thoại)"
+                text=f"Âm thanh nền / Nhạc cụ (Không phát hiện lời thoại)",
+                approximate=True,
             )
         )
 
     transcript_out = TranscriptOutput(
         video=clean_name,
         duration=round(total_duration if total_duration > 0 else 180.0, 2),
-        sentences=sentences
+        sentences=sentences,
+        approximate=True if (sentences and not has_any_words) else None,
     )
 
     # 3. Ghi ra 1 file transcript duy nhất cho video (trừ khi cli gọi làm bước trung gian trước Gemini Refiner):

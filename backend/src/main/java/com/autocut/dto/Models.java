@@ -5,6 +5,7 @@ import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import java.util.List;
+import java.util.Map;
 
 public class Models {
 
@@ -129,6 +130,7 @@ public class Models {
     ) {}
 
     @JsonIgnoreProperties(ignoreUnknown = true)
+    @JsonInclude(JsonInclude.Include.NON_NULL)
     public record CutJobResponse(
         @JsonProperty("job_id") @JsonAlias("jobId") String jobId,
         @JsonProperty("status") CutJobStatus status,
@@ -139,8 +141,24 @@ public class Models {
         @JsonProperty("clips") List<CutClipInfo> clips,
         @JsonProperty("chapters_url") @JsonAlias("chaptersUrl") String chaptersUrl,
         @JsonProperty("report_url") @JsonAlias("reportUrl") String reportUrl,
-        @JsonProperty("error") String error
-    ) {}
+        @JsonProperty("error") String error,
+        @JsonProperty("warnings") List<Map<String, Object>> warnings
+    ) {
+        public CutJobResponse(
+            String jobId,
+            CutJobStatus status,
+            int current,
+            int total,
+            int percent,
+            String message,
+            List<CutClipInfo> clips,
+            String chaptersUrl,
+            String reportUrl,
+            String error
+        ) {
+            this(jobId, status, current, total, percent, message, clips, chaptersUrl, reportUrl, error, List.of());
+        }
+    }
 
     @JsonIgnoreProperties(ignoreUnknown = true)
     public record CutRequestDTO(
@@ -148,6 +166,22 @@ public class Models {
         @JsonProperty("lesson") String lesson,
         @JsonProperty("video_name") @JsonAlias({"video", "videoName", "fileName"}) String videoName,
         @JsonProperty("total_duration") @JsonAlias({"totalDuration", "duration"}) double totalDuration,
-        @JsonProperty("segments") List<Segment> segments
-    ) {}
+        @JsonProperty("segments") List<Segment> segments,
+        @JsonProperty("video_id") @JsonAlias("videoId") Long videoId,
+        @JsonProperty("burn_subtitles") @JsonAlias("burnSubtitles") Boolean burnSubtitles,
+        @JsonProperty("subtitle_style") @JsonAlias("subtitleStyle") String subtitleStyle,
+        @JsonProperty("export_soft_subtitles") @JsonAlias("exportSoftSubtitles") Boolean exportSoftSubtitles
+    ) {
+        public CutRequestDTO(String user, String lesson, String videoName, double totalDuration, List<Segment> segments) {
+            this(user, lesson, videoName, totalDuration, segments, null, false, "default", false);
+        }
+
+        public boolean isBurnSubtitles() {
+            return Boolean.TRUE.equals(burnSubtitles);
+        }
+
+        public boolean isExportSoftSubtitles() {
+            return Boolean.TRUE.equals(exportSoftSubtitles);
+        }
+    }
 }
