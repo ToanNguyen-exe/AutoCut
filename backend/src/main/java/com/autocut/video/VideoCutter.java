@@ -78,27 +78,65 @@ public class VideoCutter {
      * NVENC dùng -rc vbr -cq thay cho -crf của libx264.
      */
     List<String> buildCommandWithEncoder(String inputSource, File outputFile, String startStr, String endStr, String encoder) {
-        if ("h264_nvenc".equals(encoder)) {
-            return List.of(
-                videoProps.getFfmpegPath(),
-                "-y",
-                "-ss", startStr,
-                "-to", endStr,
-                "-i", inputSource,
-                "-c:v", "h264_nvenc",
-                "-preset", videoProps.getNvencPreset(),
-                "-rc", "vbr",
-                "-cq", String.valueOf(videoProps.getNvencCq()),
-                "-b:v", "0",
-                // Nguồn 10-bit/4:2:2 (ProRes, nhiều camera) không được NVENC nhận trực tiếp
-                "-pix_fmt", "yuv420p",
-                "-c:a", "aac",
-                "-avoid_negative_ts", "make_zero",
-                "-movflags", "+faststart",
-                outputFile.getAbsolutePath()
-            );
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, null);
+    }
+
+    List<String> buildCommandWithWatermark(String inputSource, File outputFile, String startStr, String endStr,
+                                           String encoder, VideoWatermark.OverlaySpec watermarkSpec) {
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, watermarkSpec);
+    }
+
+    private List<String> buildEncodeCommand(String inputSource, File outputFile, String startStr, String endStr,
+                                            String encoder, VideoWatermark.OverlaySpec watermarkSpec) {
+        List<String> cmd = new ArrayList<>();
+        cmd.add(videoProps.getFfmpegPath());
+        cmd.add("-y");
+        cmd.add("-ss");
+        cmd.add(startStr);
+        cmd.add("-to");
+        cmd.add(endStr);
+        cmd.add("-i");
+        cmd.add(inputSource);
+        if (watermarkSpec != null) {
+            cmd.add("-i");
+            cmd.add(watermarkSpec.watermarkFile().toAbsolutePath().toString());
+            cmd.add("-filter_complex");
+            cmd.add(VideoWatermark.buildSingleOverlayFilter(watermarkSpec));
+            cmd.add("-map");
+            cmd.add("[vout]");
+            cmd.add("-map");
+            cmd.add("0:a?");
         }
-        return buildCommand(inputSource, outputFile, startStr, endStr);
+        if ("h264_nvenc".equals(encoder)) {
+            cmd.add("-c:v");
+            cmd.add("h264_nvenc");
+            cmd.add("-preset");
+            cmd.add(videoProps.getNvencPreset());
+            cmd.add("-rc");
+            cmd.add("vbr");
+            cmd.add("-cq");
+            cmd.add(String.valueOf(videoProps.getNvencCq()));
+            cmd.add("-b:v");
+            cmd.add("0");
+        } else {
+            cmd.add("-c:v");
+            cmd.add("libx264");
+            cmd.add("-preset");
+            cmd.add("fast");
+            cmd.add("-crf");
+            cmd.add("22");
+        }
+        // Ép 8-bit 4:2:0 để trình duyệt phát được cả khi nguồn là 10-bit 4:2:2
+        cmd.add("-pix_fmt");
+        cmd.add("yuv420p");
+        cmd.add("-c:a");
+        cmd.add("aac");
+        cmd.add("-avoid_negative_ts");
+        cmd.add("make_zero");
+        cmd.add("-movflags");
+        cmd.add("+faststart");
+        cmd.add(outputFile.getAbsolutePath());
+        return List.copyOf(cmd);
     }
 
     /**
@@ -245,6 +283,19 @@ public class VideoCutter {
     }
 
     public CutResult cut(String inputPath, String outputPath, double start, double end, double totalDuration) {
+        return cutByPath(inputPath, outputPath, start, end, totalDuration, false);
+    }
+
+    public CutResult cutWithWatermark(String inputPath, String outputPath, double start, double end) {
+        return cutWithWatermark(inputPath, outputPath, start, end, 0.0);
+    }
+
+    public CutResult cutWithWatermark(String inputPath, String outputPath, double start, double end, double totalDuration) {
+        return cutByPath(inputPath, outputPath, start, end, totalDuration, true);
+    }
+
+    private CutResult cutByPath(String inputPath, String outputPath, double start, double end,
+                                double totalDuration, boolean applyWatermark) {
         if (inputPath == null || inputPath.isBlank()) {
             return CutResult.failure("", outputPath != null ? outputPath : "", start, end, 0L,
                 ErrorCode.FILE_NOT_FOUND, "Đường dẫn tệp video nguồn không được để trống");
@@ -258,10 +309,12 @@ public class VideoCutter {
         File outFile = new File(outputPath);
 
         if (isRemoteUrl(trimmedInput)) {
-            return executeFfmpegCut(trimmedInput, getRemoteDisplayName(trimmedInput), outFile, start, end, totalDuration, true, true);
+            return executeFfmpegCut(trimmedInput, getRemoteDisplayName(trimmedInput), outFile,
+                start, end, totalDuration, true, !applyWatermark, applyWatermark);
         }
 
-        return cut(new File(trimmedInput), outFile, start, end, totalDuration);
+        return cutByFile(new File(trimmedInput), outFile, start, end, totalDuration,
+            true, !applyWatermark, applyWatermark);
     }
 
     /**
@@ -315,23 +368,15 @@ public class VideoCutter {
      * Cắt video chính xác kèm theo tổng thời lượng (totalDuration) để kẹp biên chính xác.
      */
     public CutResult cut(File inputFile, File outputFile, double start, double end, double totalDuration) {
-        String inputPathStr = inputFile != null ? inputFile.getAbsolutePath() : "";
-        String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
+        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, true, false);
+    }
 
-        // 1. Kiểm tra tính hợp lệ của tệp đầu vào
-        if (inputFile == null || !inputFile.exists() || !inputFile.isFile()) {
-            log.warn("Cắt video thất bại: Tệp nguồn không tồn tại: {}", inputPathStr);
-            return CutResult.failure(inputPathStr, outputPathStr, start, end, 0L,
-                ErrorCode.FILE_NOT_FOUND, ErrorCode.FILE_NOT_FOUND.getDescription());
-        }
+    public CutResult cutWithWatermark(File inputFile, File outputFile, double start, double end) {
+        return cutWithWatermark(inputFile, outputFile, start, end, 0.0);
+    }
 
-        if (inputFile.length() == 0) {
-            log.warn("Cắt video thất bại: Tệp nguồn rỗng 0 byte: {}", inputPathStr);
-            return CutResult.failure(inputPathStr, outputPathStr, start, end, 0L,
-                ErrorCode.FILE_EMPTY, ErrorCode.FILE_EMPTY.getDescription());
-        }
-
-        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile, start, end, totalDuration, true, true);
+    public CutResult cutWithWatermark(File inputFile, File outputFile, double start, double end, double totalDuration) {
+        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, false, true);
     }
 
     /**
@@ -342,24 +387,36 @@ public class VideoCutter {
      * keyframe sẽ làm clip dài hơn lựa chọn (2 đoạn 4s ra 10,3s thay vì 8s).
      */
     public CutResult cutExact(File inputFile, File outputFile, double start, double end) {
+        return cutByFile(inputFile, outputFile, start, end, 0.0, false, false, false);
+    }
+
+    public CutResult cutExactWithWatermark(File inputFile, File outputFile, double start, double end) {
+        return cutByFile(inputFile, outputFile, start, end, 0.0, false, false, true);
+    }
+
+    private CutResult cutByFile(File inputFile, File outputFile, double start, double end, double totalDuration,
+                                boolean applyPadding, boolean allowFastCopy, boolean applyWatermark) {
         String inputPathStr = inputFile != null ? inputFile.getAbsolutePath() : "";
         String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
         if (inputFile == null || !inputFile.exists() || !inputFile.isFile()) {
+            log.warn("Cắt video thất bại: Tệp nguồn không tồn tại: {}", inputPathStr);
             return CutResult.failure(inputPathStr, outputPathStr, start, end, 0L,
                 ErrorCode.FILE_NOT_FOUND, ErrorCode.FILE_NOT_FOUND.getDescription());
         }
         if (inputFile.length() == 0) {
+            log.warn("Cắt video thất bại: Tệp nguồn rỗng 0 byte: {}", inputPathStr);
             return CutResult.failure(inputPathStr, outputPathStr, start, end, 0L,
                 ErrorCode.FILE_EMPTY, ErrorCode.FILE_EMPTY.getDescription());
         }
-        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile, start, end, 0.0, false, false);
+        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile,
+            start, end, totalDuration, applyPadding, allowFastCopy && !applyWatermark, applyWatermark);
     }
 
     /**
      * Thực thi lệnh cắt video bằng FFmpeg cho cả tệp cục bộ và URL phát trực tuyến từ xa.
      */
     private CutResult executeFfmpegCut(String inputSource, String displayName, File outputFile, double start, double end, double totalDuration,
-                                       boolean applyPadding, boolean allowFastCopy) {
+                                       boolean applyPadding, boolean allowFastCopy, boolean applyWatermark) {
         long startTime = System.currentTimeMillis();
         String inputPathStr = inputSource != null ? inputSource : "";
         String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
@@ -408,7 +465,7 @@ public class VideoCutter {
         //    vì stream-copy bám keyframe nên mốc cắt bị lệch (đo thực tế: chọn 2×4s ra 10,3s).
         double clipDurationSec = Math.max(0.0, paddedEnd - paddedStart);
         List<String> fastCommand = buildCommandFast(inputSource, outputFile, startStr, endStr);
-        if (allowFastCopy) {
+        if (allowFastCopy && !applyWatermark) {
         log.info("Thử cắt siêu tốc bằng Stream Copy (-c copy) [{} -> {}]: thô=[{} -> {}], đệm thở=[{} -> {}]",
             displayName, outputFile.getName(), start, end, startStr, endStr);
         try {
@@ -449,9 +506,15 @@ public class VideoCutter {
         log.info("Bắt đầu cắt clip Re-encode [{} -> {}]: thô=[{} -> {}], đệm thở=[{} -> {}] (duration={}s, encoder={})",
             displayName, outputFile.getName(), start, end, startStr, endStr, videoDuration, preferredEncoder);
 
+        VideoWatermark.OverlaySpec watermarkSpec = applyWatermark
+            ? VideoWatermark.resolveForVideo(videoProps, inputSource)
+            : null;
+
         CutResult lastFailure = null;
         for (String encoder : encodersToTry) {
-            List<String> command = buildCommandWithEncoder(inputSource, outputFile, startStr, endStr, encoder);
+            List<String> command = applyWatermark
+                ? buildCommandWithWatermark(inputSource, outputFile, startStr, endStr, encoder, watermarkSpec)
+                : buildCommandWithEncoder(inputSource, outputFile, startStr, endStr, encoder);
             long encodeStartedAt = System.currentTimeMillis();
 
             try {
@@ -537,22 +600,7 @@ public class VideoCutter {
      * Xây dựng danh sách tham số FFmpeg từ nguồn video String (cục bộ hoặc URL).
      */
     List<String> buildCommand(String inputSource, File outputFile, String startStr, String endStr) {
-        return List.of(
-            videoProps.getFfmpegPath(),
-            "-y",
-            "-ss", startStr,
-            "-to", endStr,
-            "-i", inputSource,
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "22",
-            // Ép 8-bit 4:2:0 để trình duyệt phát được cả khi nguồn là 10-bit 4:2:2
-            "-pix_fmt", "yuv420p",
-            "-c:a", "aac",
-            "-avoid_negative_ts", "make_zero",
-            "-movflags", "+faststart",
-            outputFile.getAbsolutePath()
-        );
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, "libx264", null);
     }
 
     /**

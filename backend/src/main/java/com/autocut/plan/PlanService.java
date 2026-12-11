@@ -71,6 +71,15 @@ public class PlanService {
                 });
     }
 
+    /** Phân giải watermark cho job nền chỉ lưu ownerId (null = GUEST chưa đăng nhập). */
+    @Transactional(readOnly = true)
+    public boolean requiresWatermarkForUser(Long userId) {
+        if (userId == null) {
+            return requiresWatermark(null);
+        }
+        return requiresWatermark(new AuthPrincipal(userId, "", "INSTRUCTOR", false, ""));
+    }
+
     /** Được dùng AI phân tích không. Thiếu dữ liệu thì TỪ CHỐI, không mở cửa. */
     @Transactional(readOnly = true)
     public boolean canAnalyze(AuthPrincipal principal) {

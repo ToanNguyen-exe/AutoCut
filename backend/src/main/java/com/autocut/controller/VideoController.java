@@ -129,6 +129,13 @@ public class VideoController {
     /** F08 — null trong test dựng tay; production luôn có qua {@link #setAuditService}. */
     private com.autocut.audit.AuditService auditService;
 
+    /** F44 — kiểm tra gói cước (GUEST/FREE) có phải chèn logo watermark khi export MP4 không. */
+    private com.autocut.plan.PlanService planService;
+
+    private boolean requiresWatermark(com.autocut.auth.AuthPrincipal principal) {
+        return planService != null && planService.requiresWatermark(principal);
+    }
+
     /** Ghi nhật ký an toàn: thiếu bean (test dựng tay) thì bỏ qua, không NPE. */
     private void audit(com.autocut.auth.AuthPrincipal principal,
                        com.autocut.audit.AuditAction action,
@@ -271,6 +278,12 @@ public class VideoController {
     @Autowired
     public void setAuditService(com.autocut.audit.AuditService auditService) {
         this.auditService = auditService;
+    }
+
+    /** F44: ép Fail-Fast khi chạy Spring Boot để không lọt clip không watermark cho GUEST/FREE. */
+    @Autowired
+    public void setPlanService(com.autocut.plan.PlanService planService) {
+        this.planService = planService;
     }
 
 
@@ -2042,13 +2055,14 @@ public class VideoController {
         // suy ra vào closure thay vì đọc lại SecurityContext trong luồng async —
         // luồng nền không mang SecurityContext nên sẽ ném hoặc rơi về "admin".
         final String ownerKey = ownerFolderKey(principal);
+        final boolean watermark = requiresWatermark(principal);
         if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey));
+            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey, watermark));
         }
-        return executeRenderSegments(payload, ownerKey);
+        return executeRenderSegments(payload, ownerKey, watermark);
     }
 
-    private ResponseEntity<?> executeRenderSegments(Map<String, Object> payload, String ownerKey) {
+    private ResponseEntity<?> executeRenderSegments(Map<String, Object> payload, String ownerKey, boolean watermark) {
         String lesson = (String) payload.getOrDefault("lesson", "Bai05_VongLap");
         String videoName = (String) payload.getOrDefault("video", "vibe_short.mp4");
         String defaultVideoHash = payload.get("videoHash") != null ? String.valueOf(payload.get("videoHash")).trim() : "";
@@ -2115,7 +2129,9 @@ public class VideoController {
 
                         File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
                         log.info("Đang thực hiện cắt clip: {} [{} -> {}]", relFile, start, end);
-                        CutResult cutResult = videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
+                        CutResult cutResult = watermark
+                            ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end)
+                            : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
 
                         if (cutResult.success()) {
                             successCount++;
@@ -2136,7 +2152,9 @@ public class VideoController {
                     String relFile = sanitizeRelativeClipPath(slug + ".mp4", "clip_" + (successCount + 1) + ".mp4");
 
                     File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                    CutResult cutResult = videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
+                    CutResult cutResult = watermark
+                        ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end)
+                        : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
                     if (cutResult.success()) {
                         successCount++;
                         renderedFiles.add(Map.of(
@@ -2253,7 +2271,10 @@ public class VideoController {
             @RequestBody CutRequestDTO request) {
         try {
             // F02 FR-7: thư mục output/users/<khoá> lấy từ JWT, không từ body.
-            CutJobResponse response = batchVideoCutService.submitCutJob(request, ownerFolderKey(principal));
+            boolean watermark = requiresWatermark(principal);
+            CutJobResponse response = watermark
+                    ? batchVideoCutService.submitCutJob(request, ownerFolderKey(principal), true)
+                    : batchVideoCutService.submitCutJob(request, ownerFolderKey(principal));
             // F08: cắt clip là thao tác tốn tài nguyên, phải có dấu vết ai khởi tạo.
             audit(principal, com.autocut.audit.AuditAction.CUT_JOB_STARTED, "JOB", response.jobId(),
                     java.util.Map.of(
@@ -2659,8 +2680,15 @@ public class VideoController {
      * API ghép nối các video thành 1 video tổng hợp (Mục 4 SV1).
      * Hỗ trợ tự động fallback sang Concat Filter khi ghép các video khác nguồn/chuẩn thông số.
      */
+    public ResponseEntity<?> concatVideos(Map<String, Object> payload) {
+        return concatVideos(currentPrincipalOrNull(), payload);
+    }
+
     @PostMapping("/concat")
-    public ResponseEntity<?> concatVideos(@RequestBody Map<String, Object> payload) {
+    public ResponseEntity<?> concatVideos(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal
+            com.autocut.auth.AuthPrincipal principal,
+            @RequestBody Map<String, Object> payload) {
         List<?> rawClips = (List<?>) payload.get("clips");
         if (rawClips == null || rawClips.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -2711,7 +2739,10 @@ public class VideoController {
         }
 
         File outFile = outputFile.toFile();
-        com.autocut.video.ConcatResult result = videoConcat.concat(clipFiles, outFile, forceReencode);
+        boolean watermark = requiresWatermark(principal);
+        com.autocut.video.ConcatResult result = watermark
+                ? videoConcat.concat(clipFiles, outFile, forceReencode, true)
+                : videoConcat.concat(clipFiles, outFile, forceReencode);
 
         if (result.success()) {
             return ResponseEntity.ok(Map.of(
@@ -2765,10 +2796,11 @@ public class VideoController {
             @RequestBody(required = false) Map<String, Object> payload,
             @RequestParam(value = "async", defaultValue = "false") boolean async) {
         String ownerKey = ownerFolderKey(principal);
+        final boolean watermark = requiresWatermark(principal);
         if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeMergeSelectedClips(payload, ownerKey));
+            return submitAsyncExport(() -> executeMergeSelectedClips(payload, ownerKey, watermark));
         }
-        return executeMergeSelectedClips(payload, ownerKey);
+        return executeMergeSelectedClips(payload, ownerKey, watermark);
     }
 
     private static boolean isAsyncPayload(Map<String, Object> payload) {
@@ -2834,7 +2866,7 @@ public class VideoController {
      * @param ownerKey khoá thư mục lấy từ JWT — không đọc {@code payload["user"]}
      *                 vì giá trị đó do client gửi.
      */
-    private ResponseEntity<?> executeMergeSelectedClips(Map<String, Object> payload, String ownerKey) {
+    private ResponseEntity<?> executeMergeSelectedClips(Map<String, Object> payload, String ownerKey, boolean watermark) {
         if (payload == null) {
             return ResponseEntity.badRequest().body(Map.of(
                 "status", "ERROR",
@@ -2940,9 +2972,16 @@ public class VideoController {
                 // để file kết quả chứa đúng đoạn người dùng đã chọn (không dài hơn).
                 // Video nguồn là URL từ xa thì vẫn dùng đường cắt có hỗ trợ URL.
                 boolean remoteSource = src.startsWith("http://") || src.startsWith("https://");
-                CutResult cutResult = remoteSource
-                    ? videoCutter.cut(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end())
-                    : videoCutter.cutExact(new File(src), tempClipPath.toFile(), r.start(), r.end());
+                CutResult cutResult;
+                if (remoteSource) {
+                    cutResult = watermark
+                        ? videoCutter.cutWithWatermark(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end())
+                        : videoCutter.cut(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end());
+                } else {
+                    cutResult = watermark
+                        ? videoCutter.cutExactWithWatermark(new File(src), tempClipPath.toFile(), r.start(), r.end())
+                        : videoCutter.cutExact(new File(src), tempClipPath.toFile(), r.start(), r.end());
+                }
                 if (!cutResult.success()) {
                     return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
                         "status", "ERROR",
