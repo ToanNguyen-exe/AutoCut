@@ -135,6 +135,7 @@ public class BatchVideoCutService {
         public final String videoName;
         public final double totalDuration;
         public final List<Segment> segments;
+        public final boolean watermark;
         public volatile CutJobStatus status = CutJobStatus.QUEUED;
         public volatile int current = 0;
         public volatile int total = 0;
@@ -150,6 +151,11 @@ public class BatchVideoCutService {
         public volatile long completedAt = 0;
 
         public JobState(String jobId, String user, String lesson, String videoName, double totalDuration, List<Segment> segments) {
+            this(jobId, user, lesson, videoName, totalDuration, segments, false);
+        }
+
+        public JobState(String jobId, String user, String lesson, String videoName, double totalDuration,
+                        List<Segment> segments, boolean watermark) {
             this.jobId = jobId;
             this.user = user;
             this.lesson = lesson;
@@ -157,6 +163,7 @@ public class BatchVideoCutService {
             this.totalDuration = totalDuration;
             this.segments = segments != null ? segments : Collections.emptyList();
             this.total = this.segments.size();
+            this.watermark = watermark;
         }
 
         public CutJobResponse toResponse() {
@@ -188,6 +195,11 @@ public class BatchVideoCutService {
      * user của người khác là ghi clip vào dự án của họ.
      */
     public CutJobResponse submitCutJob(CutRequestDTO req, String ownerKey) {
+        return submitCutJob(req, ownerKey, false);
+    }
+
+    /** Overload cho phép gắn cờ watermark theo gói cước (F44). */
+    public CutJobResponse submitCutJob(CutRequestDTO req, String ownerKey, boolean watermark) {
         if (req == null) {
             throw new IllegalArgumentException("Yêu cầu cắt video không được để trống");
         }
@@ -207,7 +219,7 @@ public class BatchVideoCutService {
         String lesson = (req.lesson() != null && !req.lesson().isBlank()) ? req.lesson() : "lesson_01";
         String jobId = "job_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 6);
 
-        JobState state = new JobState(jobId, user, lesson, req.videoName(), req.totalDuration(), req.segments());
+        JobState state = new JobState(jobId, user, lesson, req.videoName(), req.totalDuration(), req.segments(), watermark);
         jobStore.put(jobId, state);
 
         log.info("[BatchVideoCutService] Đã nhận Job #{}: user='{}', lesson='{}', segments={}",
@@ -268,13 +280,21 @@ public class BatchVideoCutService {
                 String clipFileName = String.format("%02d_%s.mp4", i + 1, safeTopic);
                 File clipOutputFile = outputDir.resolve(clipFileName).toFile();
 
-                CutResult cutRes = videoCutter.cut(
-                    sourceFile,
-                    clipOutputFile,
-                    seg.start(),
-                    seg.end(),
-                    state.totalDuration
-                );
+                CutResult cutRes = state.watermark
+                    ? videoCutter.cutWithWatermark(
+                        sourceFile,
+                        clipOutputFile,
+                        seg.start(),
+                        seg.end(),
+                        state.totalDuration
+                    )
+                    : videoCutter.cut(
+                        sourceFile,
+                        clipOutputFile,
+                        seg.start(),
+                        seg.end(),
+                        state.totalDuration
+                    );
 
                 if (cutRes.success()) {
                     String r2Url = null;
@@ -439,6 +459,15 @@ public class BatchVideoCutService {
                                   Long videoId,
                                   BooleanSupplier isCancelled,
                                   ProgressSink progress) throws Exception {
+        return cutAllClips(request, sourceFile, videoId, isCancelled, progress, false);
+    }
+
+    public CutOutcome cutAllClips(CutRequestDTO request,
+                                  File sourceFile,
+                                  Long videoId,
+                                  BooleanSupplier isCancelled,
+                                  ProgressSink progress,
+                                  boolean watermark) throws Exception {
         List<Segment> segments = request.segments();
         int total = segments.size();
         if (total == 0) {
@@ -464,7 +493,9 @@ public class BatchVideoCutService {
                 }
                 try {
                     Path outputPath = clipOutputPath(request, idx + 1, seg);
-                    CutResult cutRes = cutOneClip(sourceFile, outputPath, seg, request.totalDuration());
+                    CutResult cutRes = watermark
+                            ? cutOneClip(sourceFile, outputPath, seg, request.totalDuration(), true)
+                            : cutOneClip(sourceFile, outputPath, seg, request.totalDuration());
                     if (!cutRes.success()) {
                         // Lỗi tạm thời (đĩa đầy, ffmpeg bận) — JobWorker sẽ thử lại.
                         firstFailure.compareAndSet(null, new CutClipException("CUT_FAILED",
@@ -588,8 +619,15 @@ public class BatchVideoCutService {
      */
     public CutResult cutOneClip(File sourceFile, Path outputPath, Segment seg, double totalDuration)
             throws IOException, InterruptedException {
+        return cutOneClip(sourceFile, outputPath, seg, totalDuration, false);
+    }
+
+    public CutResult cutOneClip(File sourceFile, Path outputPath, Segment seg, double totalDuration, boolean watermark)
+            throws IOException, InterruptedException {
         Files.createDirectories(outputPath.getParent());
-        return videoCutter.cut(sourceFile, outputPath.toFile(), seg.start(), seg.end(), totalDuration);
+        return watermark
+                ? videoCutter.cutWithWatermark(sourceFile, outputPath.toFile(), seg.start(), seg.end(), totalDuration)
+                : videoCutter.cut(sourceFile, outputPath.toFile(), seg.start(), seg.end(), totalDuration);
     }
 
     /**

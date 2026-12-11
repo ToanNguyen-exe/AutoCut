@@ -157,7 +157,7 @@ public class JobWorker {
 
     private void submit(JobType type, JobEntity job) {
         JobContext ctx = new JobContext(job.getId(), job.getVideoId(), workerId, job.getAttempts(),
-                type, job.getPayload(), this::writeProgress);
+                type, job.getPayload(), this::writeProgress, job.getOwnerId());
         running.put(job.getId(), ctx);
         executors.get(type).submit(() -> run(ctx));
     }
