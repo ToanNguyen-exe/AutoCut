@@ -63,9 +63,22 @@ O/C bị lấp và nét UT dính nhau. 0,048 là điểm cân bằng đã kiểm
 Giãn nở ở 1/6 kích thước rồi phóng lên LANCZOS: 6 giây, viền vẫn mượt.
 Khi đó đệm phải rộng gấp đôi bán kính, nếu không blur chạm góc và làm mất alpha ở góc.
 
-## Chưa làm
+## Áp dụng trong code
 
-- Chưa nối vào `VideoCutter` / `VideoConcat` — hiện mới là tài nguyên.
-- `PlanService.requiresWatermark()` đã có nhưng **chưa được gọi ở đâu** trong code chạy thật.
-- Chưa áp cho `/MergeClips`, `/Concat`, `/DownloadZip` — nếu chỉ vá `/render` thì các đường
-  khác vẫn cho ra file sạch.
+`VideoWatermark` là nơi duy nhất dựng filter. Quyết định theo gói nằm ở `PlanService.requiresWatermark`
+và được chốt ở tầng controller / job:
+
+| Đường xuất | Nơi chốt |
+|---|---|
+| `POST /render` | `VideoController` → `cutWithWatermark` |
+| `POST /cut` | `JobContext.ownerId` → `CutJobHandler` → `PlanService.requiresWatermarkForUser` |
+| `POST /merge-clips` | `VideoController` → `cutExactWithWatermark` |
+| `POST /concat` | `VideoController` → `VideoConcat.concat(..., applyWatermark=true)` |
+
+Có **hai** chốt chặn stream-copy (defense in depth): `cutByFile(..., allowFastCopy=false, ...)`
+ở call site, và `if (allowFastCopy && !applyWatermark)` trong `executeFfmpegCut`. Phá một chốt
+không đổi hành vi — phải phá cả hai mới lộ clip sạch. `VideoWatermarkFastCopyGuardTest` canh
+đúng điều đó bằng cách đếm pixel trong ảnh render thật.
+
+- Chưa áp cho `/download-zip` và `/download-clip` khi thư mục còn clip cũ sinh ra
+  **trước** khi bật tính năng. File mới tạo ra đều đã có logo; chỉ file cũ là lọt.
