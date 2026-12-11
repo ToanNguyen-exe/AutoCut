@@ -70,6 +70,18 @@ public class BatchVideoCutService {
 
     private final Map<String, JobState> jobStore = new ConcurrentHashMap<>();
 
+    /** F44 — null trong test dựng tay; production luôn có qua {@link #setWatermarkService}. */
+    private com.autocut.watermark.WatermarkService watermarkService;
+
+    /**
+     * Inject bean watermark (F44). Không đưa vào constructor vì lớp này có 5 overload
+     * cho test và mọi test đang gọi chúng.
+     */
+    @Autowired(required = false)
+    public void setWatermarkService(com.autocut.watermark.WatermarkService watermarkService) {
+        this.watermarkService = watermarkService;
+    }
+
     public BatchVideoCutService() {
         this(new VideoCutter(new VideoProps()), null, new ConfigService(), new ObjectMapper());
     }
@@ -135,6 +147,8 @@ public class BatchVideoCutService {
         public final String videoName;
         public final double totalDuration;
         public final List<Segment> segments;
+        /** F44 — job này có phải chèn logo bản quyền không, chốt lúc nhận yêu cầu. */
+        public final boolean watermark;
         public volatile CutJobStatus status = CutJobStatus.QUEUED;
         public volatile int current = 0;
         public volatile int total = 0;
@@ -150,6 +164,11 @@ public class BatchVideoCutService {
         public volatile long completedAt = 0;
 
         public JobState(String jobId, String user, String lesson, String videoName, double totalDuration, List<Segment> segments) {
+            this(jobId, user, lesson, videoName, totalDuration, segments, false);
+        }
+
+        public JobState(String jobId, String user, String lesson, String videoName, double totalDuration,
+                        List<Segment> segments, boolean watermark) {
             this.jobId = jobId;
             this.user = user;
             this.lesson = lesson;
@@ -157,6 +176,7 @@ public class BatchVideoCutService {
             this.totalDuration = totalDuration;
             this.segments = segments != null ? segments : Collections.emptyList();
             this.total = this.segments.size();
+            this.watermark = watermark;
         }
 
         public CutJobResponse toResponse() {
@@ -188,6 +208,16 @@ public class BatchVideoCutService {
      * user của người khác là ghi clip vào dự án của họ.
      */
     public CutJobResponse submitCutJob(CutRequestDTO req, String ownerKey) {
+        return submitCutJob(req, ownerKey, false);
+    }
+
+    /**
+     * Như trên, kèm cờ chèn logo bản quyền (F44).
+     *
+     * <p>Cờ được chốt ở controller (nơi có {@code SecurityContext}) rồi truyền vào,
+     * vì job chạy ở luồng nền không đọc lại được principal.
+     */
+    public CutJobResponse submitCutJob(CutRequestDTO req, String ownerKey, boolean watermark) {
         if (req == null) {
             throw new IllegalArgumentException("Yêu cầu cắt video không được để trống");
         }
@@ -207,7 +237,7 @@ public class BatchVideoCutService {
         String lesson = (req.lesson() != null && !req.lesson().isBlank()) ? req.lesson() : "lesson_01";
         String jobId = "job_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 6);
 
-        JobState state = new JobState(jobId, user, lesson, req.videoName(), req.totalDuration(), req.segments());
+        JobState state = new JobState(jobId, user, lesson, req.videoName(), req.totalDuration(), req.segments(), watermark);
         jobStore.put(jobId, state);
 
         log.info("[BatchVideoCutService] Đã nhận Job #{}: user='{}', lesson='{}', segments={}",
@@ -268,13 +298,37 @@ public class BatchVideoCutService {
                 String clipFileName = String.format("%02d_%s.mp4", i + 1, safeTopic);
                 File clipOutputFile = outputDir.resolve(clipFileName).toFile();
 
-                CutResult cutRes = videoCutter.cut(
-                    sourceFile,
-                    clipOutputFile,
-                    seg.start(),
-                    seg.end(),
-                    state.totalDuration
-                );
+                CutResult cutRes;
+                try {
+                    if (state.watermark && watermarkService != null) {
+                        cutRes = videoCutter.cut(
+                            sourceFile,
+                            clipOutputFile,
+                            seg.start(),
+                            seg.end(),
+                            state.totalDuration,
+                            watermarkService.specFor(true, sourceFile.getAbsolutePath())
+                        );
+                    } else {
+                        // Không cần logo: gọi đúng bản 5 tham số như trước, để mock trong test
+                        // stub theo chữ ký cũ vẫn khớp.
+                        cutRes = videoCutter.cut(
+                            sourceFile,
+                            clipOutputFile,
+                            seg.start(),
+                            seg.end(),
+                            state.totalDuration
+                        );
+                    }
+                } catch (IllegalStateException e) {
+                    // Cần logo mà không dựng được spec: dừng job, không xuất clip sạch.
+                    log.error("[BatchVideoCutService] Job #{}: không dựng được logo bản quyền: {}",
+                            state.jobId, e.getMessage());
+                    state.status = CutJobStatus.FAILED;
+                    state.error = "Không chèn được logo bản quyền. Vui lòng báo quản trị viên.";
+                    state.completedAt = System.currentTimeMillis();
+                    return;
+                }
 
                 if (cutRes.success()) {
                     String r2Url = null;

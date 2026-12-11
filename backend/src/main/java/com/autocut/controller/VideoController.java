@@ -129,6 +129,9 @@ public class VideoController {
     /** F08 — null trong test dựng tay; production luôn có qua {@link #setAuditService}. */
     private com.autocut.audit.AuditService auditService;
 
+    /** F44 — null trong test dựng tay; production luôn có qua {@link #setWatermarkService}. */
+    private com.autocut.watermark.WatermarkService watermarkService;
+
     /** Ghi nhật ký an toàn: thiếu bean (test dựng tay) thì bỏ qua, không NPE. */
     private void audit(com.autocut.auth.AuthPrincipal principal,
                        com.autocut.audit.AuditAction action,
@@ -252,6 +255,50 @@ public class VideoController {
     public void setAccessService(com.autocut.auth.AccessService accessService) {
         this.accessService = accessService;
     }
+
+    /**
+     * Inject bean {@link com.autocut.watermark.WatermarkService} (F44).
+     *
+     * <p>{@code required = true}: thiếu bean thì app không khởi động, cố ý như vậy.
+     * Nếu để {@code required = false}, app vẫn chạy nhưng mọi gói free tải được video
+     * sạch mà không có lỗi nào báo — đúng loại lỗi im lặng tệ nhất.
+     */
+    @Autowired
+    public void setWatermarkService(com.autocut.watermark.WatermarkService watermarkService) {
+        this.watermarkService = watermarkService;
+    }
+
+    /**
+     * Người gọi có phải chịu logo bản quyền không.
+     *
+     * <p>Trả {@code false} khi chưa inject (test dựng tay controller trực tiếp) — production
+     * không đi qua nhánh này vì setter trên là {@code required = true}.
+     */
+    private boolean watermarkRequired(com.autocut.auth.AuthPrincipal principal) {
+        return watermarkService != null && watermarkService.isRequired(principal);
+    }
+
+    /** Spec chèn logo cho một nguồn video; {@code null} nếu không cần chèn. */
+    private com.autocut.watermark.WatermarkSpec watermarkSpec(boolean required, String videoSource) {
+        return watermarkService == null ? null : watermarkService.specFor(required, videoSource);
+    }
+
+    /**
+     * Cắt một clip, chỉ gọi overload có watermark KHI thật sự cần chèn.
+     *
+     * <p>Nhánh không watermark gọi ĐÚNG overload 4 tham số như code gốc (không thêm
+     * tham số mặc định): đổi sang bản 5 tham số sẽ làm mọi test dùng Mockito stub
+     * chữ ký 4 tham số trả về null — đó là hồi quy, không phải cải tiến.
+     */
+    private CutResult cutWithWatermark(String source, File outFile, double start, double end,
+                                       boolean required) {
+        if (!required) {
+            return videoCutter.cut(source, outFile.getAbsolutePath(), start, end);
+        }
+        return videoCutter.cut(source, outFile.getAbsolutePath(), start, end, 0.0,
+                watermarkSpec(true, source));
+    }
+
 
     /**
      * Inject bean {@link com.autocut.service.AnalyzeProgressService} do Spring quản lý (fail-fast,
@@ -2042,13 +2089,16 @@ public class VideoController {
         // suy ra vào closure thay vì đọc lại SecurityContext trong luồng async —
         // luồng nền không mang SecurityContext nên sẽ ném hoặc rơi về "admin".
         final String ownerKey = ownerFolderKey(principal);
+        // F44: chốt quyết định theo gói ngay tại request thread, giống ownerKey — luồng
+        // async không mang SecurityContext nên không đọc lại được principal.
+        final boolean watermark = watermarkRequired(principal);
         if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey));
+            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey, watermark));
         }
-        return executeRenderSegments(payload, ownerKey);
+        return executeRenderSegments(payload, ownerKey, watermark);
     }
 
-    private ResponseEntity<?> executeRenderSegments(Map<String, Object> payload, String ownerKey) {
+    private ResponseEntity<?> executeRenderSegments(Map<String, Object> payload, String ownerKey, boolean watermark) {
         String lesson = (String) payload.getOrDefault("lesson", "Bai05_VongLap");
         String videoName = (String) payload.getOrDefault("video", "vibe_short.mp4");
         String defaultVideoHash = payload.get("videoHash") != null ? String.valueOf(payload.get("videoHash")).trim() : "";
@@ -2115,7 +2165,17 @@ public class VideoController {
 
                         File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
                         log.info("Đang thực hiện cắt clip: {} [{} -> {}]", relFile, start, end);
-                        CutResult cutResult = videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
+                        CutResult cutResult;
+                        try {
+                            cutResult = cutWithWatermark(segSourcePath, outFile, start, end, watermark);
+                        } catch (IllegalStateException e) {
+                            // Cần logo mà không dựng được spec: từ chối xuất, không trả file sạch.
+                            log.error("Từ chối xuất clip {} vì không dựng được logo bản quyền: {}",
+                                    relFile, e.getMessage());
+                            return ResponseEntity.status(500).body(Map.of(
+                                    "status", "ERROR",
+                                    "error", "Không chèn được logo bản quyền. Vui lòng báo quản trị viên."));
+                        }
 
                         if (cutResult.success()) {
                             successCount++;
@@ -2136,7 +2196,16 @@ public class VideoController {
                     String relFile = sanitizeRelativeClipPath(slug + ".mp4", "clip_" + (successCount + 1) + ".mp4");
 
                     File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                    CutResult cutResult = videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
+                    CutResult cutResult;
+                    try {
+                        cutResult = cutWithWatermark(segSourcePath, outFile, start, end, watermark);
+                    } catch (IllegalStateException e) {
+                        log.error("Từ chối xuất clip {} vì không dựng được logo bản quyền: {}",
+                                relFile, e.getMessage());
+                        return ResponseEntity.status(500).body(Map.of(
+                                "status", "ERROR",
+                                "error", "Không chèn được logo bản quyền. Vui lòng báo quản trị viên."));
+                    }
                     if (cutResult.success()) {
                         successCount++;
                         renderedFiles.add(Map.of(
@@ -2253,7 +2322,8 @@ public class VideoController {
             @RequestBody CutRequestDTO request) {
         try {
             // F02 FR-7: thư mục output/users/<khoá> lấy từ JWT, không từ body.
-            CutJobResponse response = batchVideoCutService.submitCutJob(request, ownerFolderKey(principal));
+            CutJobResponse response = batchVideoCutService.submitCutJob(request, ownerFolderKey(principal),
+                    watermarkRequired(principal));
             // F08: cắt clip là thao tác tốn tài nguyên, phải có dấu vết ai khởi tạo.
             audit(principal, com.autocut.audit.AuditAction.CUT_JOB_STARTED, "JOB", response.jobId(),
                     java.util.Map.of(
@@ -2658,9 +2728,19 @@ public class VideoController {
     /**
      * API ghép nối các video thành 1 video tổng hợp (Mục 4 SV1).
      * Hỗ trợ tự động fallback sang Concat Filter khi ghép các video khác nguồn/chuẩn thông số.
+     *
+     * <p>Overload không có {@code principal} giữ cho client và test cũ; nó đi qua nhánh
+     * "chưa đăng nhập" nên tra gói ra GUEST — GUEST có watermark, tức là fail-closed.
      */
-    @PostMapping("/concat")
     public ResponseEntity<?> concatVideos(@RequestBody Map<String, Object> payload) {
+        return concatVideos(null, payload);
+    }
+
+    @PostMapping("/concat")
+    public ResponseEntity<?> concatVideos(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal
+            com.autocut.auth.AuthPrincipal principal,
+            @RequestBody Map<String, Object> payload) {
         List<?> rawClips = (List<?>) payload.get("clips");
         if (rawClips == null || rawClips.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -2711,7 +2791,27 @@ public class VideoController {
         }
 
         File outFile = outputFile.toFile();
-        com.autocut.video.ConcatResult result = videoConcat.concat(clipFiles, outFile, forceReencode);
+        com.autocut.video.ConcatResult result;
+        try {
+            // F44: cần logo thì bắt buộc re-encode — demuxer -c copy không chèn được overlay.
+            // Logo áp lên bản ghép cuối, không áp từng clip, nên chỉ tốn một lượt encode.
+            boolean watermark = watermarkRequired(principal);
+            if (watermark) {
+                com.autocut.watermark.WatermarkSpec wmSpec =
+                        watermarkSpec(true, clipFiles.get(0).getAbsolutePath());
+                result = videoConcat.concat(clipFiles, outFile, true, wmSpec);
+            } else {
+                // Không cần logo: gọi đúng overload 3 tham số như code gốc, để mock trong
+                // test stub chữ ký đó vẫn khớp.
+                result = videoConcat.concat(clipFiles, outFile, forceReencode);
+            }
+        } catch (IllegalStateException e) {
+            log.error("Từ chối ghép video vì không dựng được logo bản quyền: {}", e.getMessage());
+            return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
+                "status", "ERROR",
+                "error", "Không chèn được logo bản quyền. Vui lòng báo quản trị viên."
+            ));
+        }
 
         if (result.success()) {
             return ResponseEntity.ok(Map.of(
@@ -2765,10 +2865,11 @@ public class VideoController {
             @RequestBody(required = false) Map<String, Object> payload,
             @RequestParam(value = "async", defaultValue = "false") boolean async) {
         String ownerKey = ownerFolderKey(principal);
+        final boolean watermark = watermarkRequired(principal);
         if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeMergeSelectedClips(payload, ownerKey));
+            return submitAsyncExport(() -> executeMergeSelectedClips(payload, ownerKey, watermark));
         }
-        return executeMergeSelectedClips(payload, ownerKey);
+        return executeMergeSelectedClips(payload, ownerKey, watermark);
     }
 
     private static boolean isAsyncPayload(Map<String, Object> payload) {
@@ -2834,7 +2935,7 @@ public class VideoController {
      * @param ownerKey khoá thư mục lấy từ JWT — không đọc {@code payload["user"]}
      *                 vì giá trị đó do client gửi.
      */
-    private ResponseEntity<?> executeMergeSelectedClips(Map<String, Object> payload, String ownerKey) {
+    private ResponseEntity<?> executeMergeSelectedClips(Map<String, Object> payload, String ownerKey, boolean watermark) {
         if (payload == null) {
             return ResponseEntity.badRequest().body(Map.of(
                 "status", "ERROR",
@@ -2940,9 +3041,25 @@ public class VideoController {
                 // để file kết quả chứa đúng đoạn người dùng đã chọn (không dài hơn).
                 // Video nguồn là URL từ xa thì vẫn dùng đường cắt có hỗ trợ URL.
                 boolean remoteSource = src.startsWith("http://") || src.startsWith("https://");
-                CutResult cutResult = remoteSource
-                    ? videoCutter.cut(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end())
-                    : videoCutter.cutExact(new File(src), tempClipPath.toFile(), r.start(), r.end());
+                CutResult cutResult;
+                try {
+                    if (!watermark) {
+                        cutResult = remoteSource
+                            ? videoCutter.cut(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end())
+                            : videoCutter.cutExact(new File(src), tempClipPath.toFile(), r.start(), r.end());
+                    } else {
+                        com.autocut.watermark.WatermarkSpec wmSpec = watermarkSpec(true, src);
+                        cutResult = remoteSource
+                            ? videoCutter.cut(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end(), 0.0, wmSpec)
+                            : videoCutter.cutExact(new File(src), tempClipPath.toFile(), r.start(), r.end(), wmSpec);
+                    }
+                } catch (IllegalStateException e) {
+                    log.error("Từ chối gộp clip vì không dựng được logo bản quyền: {}", e.getMessage());
+                    return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
+                        "status", "ERROR",
+                        "error", "Không chèn được logo bản quyền. Vui lòng báo quản trị viên."
+                    ));
+                }
                 if (!cutResult.success()) {
                     return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
                         "status", "ERROR",

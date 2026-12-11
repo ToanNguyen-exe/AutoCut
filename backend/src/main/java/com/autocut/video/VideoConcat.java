@@ -4,6 +4,8 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
+import com.autocut.watermark.WatermarkSpec;
+
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
@@ -54,6 +56,20 @@ public class VideoConcat {
      * @return ConcatResult
      */
     public ConcatResult concat(List<File> clips, File output, boolean forceReencode) {
+        return concat(clips, output, forceReencode, null);
+    }
+
+    /**
+     * Ghép clip, tuỳ chọn chèn logo bản quyền lên bản ghép cuối (F44).
+     *
+     * <p>Logo áp <b>một lần trên output</b>, không áp từng clip: overlay từng clip rồi
+     * concat sẽ làm logo nhấp nháy ở mối nối và tốn N lượt encode thay vì 1.
+     *
+     * <p>Có watermark thì buộc đi nhánh {@code concatWithFilter} — demuxer {@code -c copy}
+     * không mang được filter.
+     */
+    public ConcatResult concat(List<File> clips, File output, boolean forceReencode,
+                               WatermarkSpec watermark) {
         long startTime = System.currentTimeMillis();
         List<String> inputPaths = toStringPaths(clips);
         String outputPath = output != null ? output.getAbsolutePath() : "";
@@ -111,7 +127,8 @@ public class VideoConcat {
         }
 
         // 4. Nếu không yêu cầu ép re-encode, thử trước chế độ nhanh (-c copy)
-        if (!forceReencode) {
+        //    Có watermark thì bỏ qua nhánh này: -c copy không mang được filter overlay.
+        if (!forceReencode && watermark == null) {
             ConcatResult fastResult = tryFastConcat(clips, output, inputPaths, outputPath, startTime);
             if (fastResult.success()) {
                 return fastResult;
@@ -131,7 +148,7 @@ public class VideoConcat {
         }
 
         // 5. Chế độ an toàn: Chuẩn hóa tỉ lệ (scale/pad 1080p), đồng bộ fps và audio qua filter_complex
-        return concatWithFilter(clips, output, inputPaths, outputPath, startTime);
+        return concatWithFilter(clips, output, inputPaths, outputPath, startTime, watermark);
     }
 
     /**
@@ -199,8 +216,16 @@ public class VideoConcat {
      * đồng bộ fps=30 và resample âm thanh về 44.1kHz Stereo.
      */
     public ConcatResult concatWithFilter(List<File> clips, File output, List<String> inputPaths, String outputPath, long startTime) {
+        return concatWithFilter(clips, output, inputPaths, outputPath, startTime, null);
+    }
+
+    /**
+     * Như trên, kèm logo bản quyền áp lên bản ghép cuối (F44).
+     */
+    public ConcatResult concatWithFilter(List<File> clips, File output, List<String> inputPaths,
+                                         String outputPath, long startTime, WatermarkSpec watermark) {
         try {
-            List<String> command = buildCommandFilter(clips, output);
+            List<String> command = buildCommandFilter(clips, output, watermark);
             log.info("Bắt đầu ghép {} clip bằng Safe Concat Filter -> {}", clips.size(), output.getName());
 
             ProcessBuilder pb = new ProcessBuilder(command);
@@ -257,6 +282,18 @@ public class VideoConcat {
      * Xây dựng câu lệnh FFmpeg Concat Filter để chuẩn hóa và ghép các video khác thông số.
      */
     List<String> buildCommandFilter(List<File> clips, File output) {
+        return buildCommandFilter(clips, output, null);
+    }
+
+    /**
+     * Xây dựng câu lệnh FFmpeg Concat Filter, tuỳ chọn chèn logo (F44).
+     *
+     * <p>Logo là input cuối cùng ({@code -i logo}) nên nhãn của nó là {@code [N:v]} với
+     * {@code N = clips.size()}; nhãn {@code [v]} của concat KHÔNG va chạm vì nó không
+     * trùng số. Overlay đặt sau concat để logo nằm trên toàn bộ bản ghép, không nhấp
+     * nháy ở mối nối.
+     */
+    List<String> buildCommandFilter(List<File> clips, File output, WatermarkSpec watermark) {
         List<String> cmd = new ArrayList<>();
         String encoder = EncoderSupport.resolve(videoProps);
         cmd.add(videoProps.getFfmpegPath());
@@ -265,6 +302,12 @@ public class VideoConcat {
         for (File clip : clips) {
             cmd.add("-i");
             cmd.add(clip.getAbsolutePath());
+        }
+
+        // F44: logo là input cuối cùng, ngay sau các clip.
+        if (watermark != null) {
+            cmd.add("-i");
+            cmd.add(watermark.logoFile().toAbsolutePath().toString());
         }
 
         StringBuilder filter = new StringBuilder();
@@ -283,14 +326,26 @@ public class VideoConcat {
         for (int i = 0; i < n; i++) {
             filter.append(String.format("[v%d][a%d]", i, i));
         }
-        filter.append(String.format("concat=n=%d:v=1:a=1[v][a]", n));
+
+        if (watermark != null) {
+            // Nhãn trung gian cho kết quả concat, rồi overlay logo lên đó.
+            // Filter của WatermarkService viết cho lệnh 2 input ([1:v] logo, [0:v] video);
+            // ở đây phải đổi sang chỉ số thật của lệnh concat nhiều input.
+            filter.append(String.format("concat=n=%d:v=1:a=1[vc][ac];", n));
+            String logoFilter = watermark.filter()
+                    .replace("[1:v]", "[" + n + ":v]")
+                    .replace("[0:v]", "[vc]");
+            filter.append(logoFilter).append("[v]");
+        } else {
+            filter.append(String.format("concat=n=%d:v=1:a=1[v][a]", n));
+        }
 
         cmd.add("-filter_complex");
         cmd.add(filter.toString());
         cmd.add("-map");
         cmd.add("[v]");
         cmd.add("-map");
-        cmd.add("[a]");
+        cmd.add(watermark != null ? "[ac]" : "[a]");
         cmd.add("-c:v");
         cmd.add(encoder);
         if (EncoderSupport.NVENC.equals(encoder)) {

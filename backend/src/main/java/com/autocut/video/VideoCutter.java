@@ -1,6 +1,7 @@
 package com.autocut.video;
 
 import com.autocut.service.ConfigService;
+import com.autocut.watermark.WatermarkSpec;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -78,6 +79,19 @@ public class VideoCutter {
      * NVENC dùng -rc vbr -cq thay cho -crf của libx264.
      */
     List<String> buildCommandWithEncoder(String inputSource, File outputFile, String startStr, String endStr, String encoder) {
+        return buildCommandWithEncoder(inputSource, outputFile, startStr, endStr, encoder, null);
+    }
+
+    /**
+     * Như trên, kèm logo bản quyền (F44). {@code watermark == null} thì giữ nguyên hành vi cũ.
+     */
+    List<String> buildCommandWithEncoder(String inputSource, File outputFile, String startStr,
+                                         String endStr, String encoder, WatermarkSpec watermark) {
+        if (watermark != null) {
+            // Overlay bắt buộc phải giải mã + mã hoá lại, nên mọi nhánh có watermark
+            // đều đi qua libx264/NVENC với filter_complex, không dùng -c copy.
+            return buildCommand(inputSource, outputFile, startStr, endStr, watermark);
+        }
         if ("h264_nvenc".equals(encoder)) {
             return List.of(
                 videoProps.getFfmpegPath(),
@@ -245,6 +259,14 @@ public class VideoCutter {
     }
 
     public CutResult cut(String inputPath, String outputPath, double start, double end, double totalDuration) {
+        return cut(inputPath, outputPath, start, end, totalDuration, null);
+    }
+
+    /**
+     * Cắt video theo đường dẫn String, kèm logo bản quyền (F44).
+     */
+    public CutResult cut(String inputPath, String outputPath, double start, double end,
+                         double totalDuration, WatermarkSpec watermark) {
         if (inputPath == null || inputPath.isBlank()) {
             return CutResult.failure("", outputPath != null ? outputPath : "", start, end, 0L,
                 ErrorCode.FILE_NOT_FOUND, "Đường dẫn tệp video nguồn không được để trống");
@@ -258,10 +280,11 @@ public class VideoCutter {
         File outFile = new File(outputPath);
 
         if (isRemoteUrl(trimmedInput)) {
-            return executeFfmpegCut(trimmedInput, getRemoteDisplayName(trimmedInput), outFile, start, end, totalDuration, true, true);
+            return executeFfmpegCut(trimmedInput, getRemoteDisplayName(trimmedInput), outFile,
+                    start, end, totalDuration, true, true, watermark);
         }
 
-        return cut(new File(trimmedInput), outFile, start, end, totalDuration);
+        return cut(new File(trimmedInput), outFile, start, end, totalDuration, watermark);
     }
 
     /**
@@ -315,6 +338,14 @@ public class VideoCutter {
      * Cắt video chính xác kèm theo tổng thời lượng (totalDuration) để kẹp biên chính xác.
      */
     public CutResult cut(File inputFile, File outputFile, double start, double end, double totalDuration) {
+        return cut(inputFile, outputFile, start, end, totalDuration, null);
+    }
+
+    /**
+     * Cắt video kèm logo bản quyền (F44). {@code watermark == null} giữ nguyên hành vi cũ.
+     */
+    public CutResult cut(File inputFile, File outputFile, double start, double end, double totalDuration,
+                         WatermarkSpec watermark) {
         String inputPathStr = inputFile != null ? inputFile.getAbsolutePath() : "";
         String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
 
@@ -331,7 +362,8 @@ public class VideoCutter {
                 ErrorCode.FILE_EMPTY, ErrorCode.FILE_EMPTY.getDescription());
         }
 
-        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile, start, end, totalDuration, true, true);
+        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile,
+                start, end, totalDuration, true, true, watermark);
     }
 
     /**
@@ -342,6 +374,14 @@ public class VideoCutter {
      * keyframe sẽ làm clip dài hơn lựa chọn (2 đoạn 4s ra 10,3s thay vì 8s).
      */
     public CutResult cutExact(File inputFile, File outputFile, double start, double end) {
+        return cutExact(inputFile, outputFile, start, end, null);
+    }
+
+    /**
+     * Như {@link #cutExact(File, File, double, double)} nhưng kèm logo bản quyền (F44).
+     */
+    public CutResult cutExact(File inputFile, File outputFile, double start, double end,
+                              WatermarkSpec watermark) {
         String inputPathStr = inputFile != null ? inputFile.getAbsolutePath() : "";
         String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
         if (inputFile == null || !inputFile.exists() || !inputFile.isFile()) {
@@ -352,7 +392,7 @@ public class VideoCutter {
             return CutResult.failure(inputPathStr, outputPathStr, start, end, 0L,
                 ErrorCode.FILE_EMPTY, ErrorCode.FILE_EMPTY.getDescription());
         }
-        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile, start, end, 0.0, false, false);
+        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile, start, end, 0.0, false, false, watermark);
     }
 
     /**
@@ -360,6 +400,19 @@ public class VideoCutter {
      */
     private CutResult executeFfmpegCut(String inputSource, String displayName, File outputFile, double start, double end, double totalDuration,
                                        boolean applyPadding, boolean allowFastCopy) {
+        return executeFfmpegCut(inputSource, displayName, outputFile, start, end, totalDuration,
+                applyPadding, allowFastCopy, null);
+    }
+
+    /**
+     * Thực thi lệnh cắt video bằng FFmpeg, có thể kèm logo bản quyền (F44).
+     *
+     * <p>Khi có watermark, {@code allowFastCopy} bị bỏ qua: {@code -c copy} không
+     * chèn được filter nên nếu để nó chạy thì clip ra vẫn sạch, tức là người dùng gói
+     * free lách được bằng cách chọn chế độ siêu tốc.
+     */
+    private CutResult executeFfmpegCut(String inputSource, String displayName, File outputFile, double start, double end, double totalDuration,
+                                       boolean applyPadding, boolean allowFastCopy, WatermarkSpec watermark) {
         long startTime = System.currentTimeMillis();
         String inputPathStr = inputSource != null ? inputSource : "";
         String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
@@ -368,6 +421,9 @@ public class VideoCutter {
             return CutResult.failure(inputPathStr, "", start, end, 0L,
                 ErrorCode.UNKNOWN_ERROR, "Tệp đích không được null");
         }
+
+        // Kèm logo thì buộc re-encode: -c copy không mang được filter overlay.
+        final boolean fastCopyAllowed = allowFastCopy && watermark == null;
 
         // 2. Kiểm tra mốc thời gian cắt thô
         if (start < 0 || end <= start) {
@@ -408,7 +464,7 @@ public class VideoCutter {
         //    vì stream-copy bám keyframe nên mốc cắt bị lệch (đo thực tế: chọn 2×4s ra 10,3s).
         double clipDurationSec = Math.max(0.0, paddedEnd - paddedStart);
         List<String> fastCommand = buildCommandFast(inputSource, outputFile, startStr, endStr);
-        if (allowFastCopy) {
+        if (fastCopyAllowed) {
         log.info("Thử cắt siêu tốc bằng Stream Copy (-c copy) [{} -> {}]: thô=[{} -> {}], đệm thở=[{} -> {}]",
             displayName, outputFile.getName(), start, end, startStr, endStr);
         try {
@@ -451,7 +507,7 @@ public class VideoCutter {
 
         CutResult lastFailure = null;
         for (String encoder : encodersToTry) {
-            List<String> command = buildCommandWithEncoder(inputSource, outputFile, startStr, endStr, encoder);
+            List<String> command = buildCommandWithEncoder(inputSource, outputFile, startStr, endStr, encoder, watermark);
             long encodeStartedAt = System.currentTimeMillis();
 
             try {
@@ -537,6 +593,40 @@ public class VideoCutter {
      * Xây dựng danh sách tham số FFmpeg từ nguồn video String (cục bộ hoặc URL).
      */
     List<String> buildCommand(String inputSource, File outputFile, String startStr, String endStr) {
+        return buildCommand(inputSource, outputFile, startStr, endStr, null);
+    }
+
+    /**
+     * Xây dựng lệnh FFmpeg có kèm logo bản quyền (F44).
+     *
+     * <p>Logo là input thứ hai nên phải đặt SAU {@code -i} của video: đặt trước thì
+     * {@code -ss/-to} (vốn áp cho input kế tiếp) sẽ cắt nhầm sang ảnh logo và clip
+     * ra không có hình.
+     *
+     * <p>{@code format=auto} trong {@code overlay} là bắt buộc — thiếu nó, vùng trong
+     * suốt của PNG bị vẽ thành đen.
+     */
+    List<String> buildCommand(String inputSource, File outputFile, String startStr, String endStr,
+                              WatermarkSpec watermark) {
+        if (watermark != null) {
+            return List.of(
+                videoProps.getFfmpegPath(),
+                "-y",
+                "-ss", startStr,
+                "-to", endStr,
+                "-i", inputSource,
+                "-i", watermark.logoFile().toAbsolutePath().toString(),
+                "-filter_complex", watermark.filter(),
+                "-c:v", "libx264",
+                "-preset", "fast",
+                "-crf", "22",
+                "-pix_fmt", "yuv420p",
+                "-c:a", "aac",
+                "-avoid_negative_ts", "make_zero",
+                "-movflags", "+faststart",
+                outputFile.getAbsolutePath()
+            );
+        }
         return List.of(
             videoProps.getFfmpegPath(),
             "-y",
