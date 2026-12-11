@@ -26,9 +26,15 @@ public class TicketAuthFilter extends OncePerRequestFilter {
     private static final String ANALYZE_PROGRESS_SUFFIX = "/stream";
 
     private final TicketService ticketService;
+    private RolePermissionService rolePermissionService;
 
     public TicketAuthFilter(TicketService ticketService) {
         this.ticketService = ticketService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
     @Override
@@ -72,7 +78,7 @@ public class TicketAuthFilter extends OncePerRequestFilter {
             UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
                     principal,
                     null,
-                    List.of(new SimpleGrantedAuthority("ROLE_" + role))
+                    JwtAuthFilter.buildAuthorities(role, rolePermissionService, principal)
             );
             SecurityContextHolder.getContext().setAuthentication(auth);
             filterChain.doFilter(request, response);

@@ -3,9 +3,12 @@ package com.autocut.controller;
 import com.autocut.auth.AuthException;
 import com.autocut.auth.AuthPrincipal;
 import com.autocut.auth.AuthService;
+import com.autocut.auth.RolePermissionCatalog;
+import com.autocut.auth.RolePermissionService;
 import com.autocut.auth.TicketService;
 import com.autocut.entity.UserEntity;
 import jakarta.servlet.http.HttpServletRequest;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
@@ -37,12 +40,18 @@ public class AuthController {
     private final AuthService authService;
     private final TicketService ticketService;
     private final com.autocut.audit.AuditService auditService;
+    private RolePermissionService rolePermissionService;
 
     public AuthController(AuthService authService, TicketService ticketService,
                           com.autocut.audit.AuditService auditService) {
         this.authService = authService;
         this.ticketService = ticketService;
         this.auditService = auditService;
+    }
+
+    @Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
     @PostMapping("/login")
@@ -123,7 +132,7 @@ public class AuthController {
     @GetMapping("/me")
     public ResponseEntity<Map<String, Object>> me(@AuthenticationPrincipal AuthPrincipal principal) {
         UserEntity user = requireUser(principal);
-        return ResponseEntity.ok(toUserDto(user));
+        return ResponseEntity.ok(toUserResponseDto(user));
     }
 
     @PatchMapping("/me")
@@ -136,7 +145,7 @@ public class AuthController {
         }
         String fullName = firstNonBlank(body, "full_name", "fullName", "name");
         UserEntity updated = authService.updateProfile(principal.userId(), fullName);
-        return ResponseEntity.ok(toUserDto(updated));
+        return ResponseEntity.ok(toUserResponseDto(updated));
     }
 
     @PostMapping("/change-password")
@@ -193,13 +202,36 @@ public class AuthController {
         return authService.getUserById(principal.userId());
     }
 
-    private static Map<String, Object> toTokenResponse(AuthService.LoginResult result) {
+    private Map<String, Object> toTokenResponse(AuthService.LoginResult result) {
         Map<String, Object> payload = new LinkedHashMap<>();
         payload.put("access_token", result.accessToken());
         payload.put("token_type", "Bearer");
         payload.put("expires_in", result.expiresInSeconds());
-        payload.put("user", toUserDto(result.user()));
+        payload.put("user", toUserResponseDto(result.user()));
         return payload;
+    }
+
+    private Map<String, Object> toUserResponseDto(UserEntity u) {
+        Map<String, Object> dto = toUserDto(u);
+        RolePermissionCatalog.RolePermissionsSet perms;
+        String roleName;
+        if (rolePermissionService != null) {
+            perms = rolePermissionService.permissionsForRole(u.getRole());
+            roleName = rolePermissionService.displayNameForRole(u.getRole());
+        } else {
+            String key = u.getRole() != null ? u.getRole().trim().toUpperCase() : "INSTRUCTOR";
+            perms = RolePermissionCatalog.DEFAULT_BY_ROLE.getOrDefault(
+                    key,
+                    RolePermissionCatalog.DEFAULT_BY_ROLE.get("INSTRUCTOR")
+            );
+            roleName = key;
+        }
+        dto.put("role_name", roleName);
+        dto.put("permissions", Map.of(
+                "visibility", perms.visibility(),
+                "features", perms.features()
+        ));
+        return dto;
     }
 
     static Map<String, Object> toUserDto(UserEntity u) {

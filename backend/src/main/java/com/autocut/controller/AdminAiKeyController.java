@@ -3,6 +3,8 @@ package com.autocut.controller;
 import com.autocut.ai.AiKeyService;
 import com.autocut.auth.AuthException;
 import com.autocut.auth.AuthPrincipal;
+import com.autocut.auth.RolePermissionService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -25,9 +27,15 @@ import java.util.Map;
 public class AdminAiKeyController {
 
     private final AiKeyService aiKeyService;
+    private RolePermissionService rolePermissionService;
 
     public AdminAiKeyController(AiKeyService aiKeyService) {
         this.aiKeyService = aiKeyService;
+    }
+
+    @Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
     @GetMapping
@@ -91,7 +99,11 @@ public class AdminAiKeyController {
         return ResponseEntity.ok(aiKeyService.testKey(provider, candidateKey));
     }
 
-    private static void requireAdmin(AuthPrincipal principal) {
+    private void requireAdmin(AuthPrincipal principal) {
+        if (rolePermissionService != null) {
+            rolePermissionService.requireAdminOrManagePermission(principal);
+            return;
+        }
         if (principal == null) {
             throw new AuthException(HttpStatus.UNAUTHORIZED, "AUTH_REQUIRED", "Chưa đăng nhập.");
         }

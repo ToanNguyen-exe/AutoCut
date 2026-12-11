@@ -53,6 +53,8 @@ interface StudioTimelineProps {
   isPlaying?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
+  canEditSegments?: boolean;
+  canExportVideo?: boolean;
   transcript?: TranscriptData;
   joinedVideos?: JoinedVideoClip[];
   volume?: number;
@@ -81,6 +83,8 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   isPlaying,
   canUndo = false,
   canRedo = false,
+  canEditSegments = true,
+  canExportVideo = true,
   transcript,
   joinedVideos = [],
   volume = 100,
@@ -501,9 +505,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Undo */}
           <button
             onClick={onUndo}
-            disabled={!canUndo}
+            disabled={!canUndo || !canEditSegments}
             className={`p-1.5 rounded-lg transition ${
-              canUndo
+              canUndo && canEditSegments
                 ? "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/10"
                 : "text-slate-300 dark:text-slate-600 cursor-not-allowed"
             }`}
@@ -515,9 +519,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Redo */}
           <button
             onClick={onRedo}
-            disabled={!canRedo}
+            disabled={!canRedo || !canEditSegments}
             className={`p-1.5 rounded-lg transition ${
-              canRedo
+              canRedo && canEditSegments
                 ? "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/10"
                 : "text-slate-300 dark:text-slate-600 cursor-not-allowed"
             }`}
@@ -529,8 +533,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Split / Cắt */}
           <button
             onClick={handleSplitAtPlayhead}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-white/80 dark:hover:bg-white/10 border border-slate-200/80 dark:border-white/10 transition cursor-pointer"
-            title="Tách phân đoạn tại con trỏ đỏ"
+            disabled={!canEditSegments}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-white/80 dark:hover:bg-white/10 border border-slate-200/80 dark:border-white/10 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            title={canEditSegments ? "Tách phân đoạn tại con trỏ đỏ" : "Vai trò chưa được cấp quyền sửa phân đoạn"}
           >
             <Scissors className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
             <span>Cắt</span>
@@ -539,8 +544,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Delete active segment */}
           <button
             onClick={handleDeleteActive}
-            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer"
-            title="Xóa phân đoạn đang chọn"
+            disabled={!canEditSegments}
+            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            title={canEditSegments ? "Xóa phân đoạn đang chọn" : "Vai trò chưa được cấp quyền sửa phân đoạn"}
           >
             <Trash2 className="w-4 h-4" />
           </button>
@@ -550,16 +556,18 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
             <button
               type="button"
               onClick={handleMergeCheckedClick}
-              disabled={!canMergeChecked || isMergingSelectedClips}
+              disabled={!canMergeChecked || isMergingSelectedClips || !canEditSegments || !canExportVideo}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold border transition ${
-                canMergeChecked && !isMergingSelectedClips
+                canMergeChecked && !isMergingSelectedClips && canEditSegments && canExportVideo
                   ? mergeValidation.ok
                     ? "bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-xs cursor-pointer"
                     : "bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700 shadow-2xs cursor-pointer"
                   : "bg-slate-100 dark:bg-white/5 text-slate-400 dark:text-slate-500 border-slate-200/80 dark:border-white/10 cursor-not-allowed"
               }`}
               title={
-                canMergeChecked
+                !canEditSegments || !canExportVideo
+                  ? "Vai trò chưa được cấp quyền sửa & xuất gộp phân đoạn"
+                  : canMergeChecked
                   ? mergeValidation.ok
                     ? `Gộp ${validCheckedIds.length} phân đoạn đã tích thành 1 đoạn trên track Nội dung`
                     : mergeValidation.reason

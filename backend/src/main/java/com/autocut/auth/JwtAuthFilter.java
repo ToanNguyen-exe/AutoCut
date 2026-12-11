@@ -29,9 +29,15 @@ public class JwtAuthFilter extends OncePerRequestFilter {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final JwtService jwtService;
+    private RolePermissionService rolePermissionService;
 
     public JwtAuthFilter(JwtService jwtService) {
         this.jwtService = jwtService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
     @Override
@@ -60,7 +66,7 @@ public class JwtAuthFilter extends OncePerRequestFilter {
             UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
                     principal,
                     null,
-                    List.of(new SimpleGrantedAuthority("ROLE_" + role))
+                    buildAuthorities(role, rolePermissionService, principal)
             );
             SecurityContextHolder.getContext().setAuthentication(auth);
             filterChain.doFilter(request, response);
@@ -77,6 +83,20 @@ public class JwtAuthFilter extends OncePerRequestFilter {
                 || "/api/v1/auth/logout".equals(uri)
                 || "/api/v1/auth/refresh".equals(uri)
                 || "/api/v1/auth/login".equals(uri);
+    }
+
+    static List<SimpleGrantedAuthority> buildAuthorities(
+            String role,
+            RolePermissionService rolePermissionService,
+            AuthPrincipal principal) {
+        List<SimpleGrantedAuthority> authorities = new java.util.ArrayList<>();
+        authorities.add(new SimpleGrantedAuthority("ROLE_" + role));
+        if (!"ADMIN".equalsIgnoreCase(role)
+                && rolePermissionService != null
+                && rolePermissionService.canManageUsersRoles(principal)) {
+            authorities.add(new SimpleGrantedAuthority("ROLE_ADMIN_MANAGER"));
+        }
+        return List.copyOf(authorities);
     }
 
     static String normalizeUri(HttpServletRequest request) {

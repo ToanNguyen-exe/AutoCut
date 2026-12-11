@@ -4,6 +4,9 @@ import com.autocut.ai.AiChatService;
 import com.autocut.ai.AiKeyService;
 import com.autocut.auth.AuthException;
 import com.autocut.auth.AuthPrincipal;
+import com.autocut.auth.RolePermissionCatalog;
+import com.autocut.auth.RolePermissionService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -26,10 +29,16 @@ public class AiChatController {
 
     private final AiKeyService aiKeyService;
     private final AiChatService aiChatService;
+    private RolePermissionService rolePermissionService;
 
     public AiChatController(AiKeyService aiKeyService, AiChatService aiChatService) {
         this.aiKeyService = aiKeyService;
         this.aiChatService = aiChatService;
+    }
+
+    @Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
     @GetMapping("/providers")
@@ -59,6 +68,9 @@ public class AiChatController {
 
         if (principal == null) {
             throw new AuthException(HttpStatus.UNAUTHORIZED, "AUTH_REQUIRED", "Chưa đăng nhập.");
+        }
+        if (rolePermissionService != null) {
+            rolePermissionService.requireFeature(principal, RolePermissionCatalog.FEATURE_AI_CHAT);
         }
         if (body == null) {
             throw new AuthException(HttpStatus.BAD_REQUEST, "INVALID_REQUEST", "Thiếu nội dung hội thoại.");
