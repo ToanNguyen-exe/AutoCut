@@ -709,8 +709,9 @@ class VideoCutterSubtitleTest {
     }
 
     @Test
-    void batchCutExecuteJob_uploadsSoftSrtToR2_andReportsFastCueWarnings() throws Exception {
-        // Audit Pass #2 Bug #8b: executeJob (legacy /cut) phải upload .srt lên R2 và trả warnings SUBTITLE_FAST_CUES
+    void batchCutExecuteJob_writesLocalSoftSrtWithoutDeadR2Upload_andReportsFastCueWarnings() throws Exception {
+        // F23 FR-8 + §6.1: executeJob ghi .srt mềm cạnh .mp4 trên đĩa (để tải/nén ZIP) và báo SUBTITLE_FAST_CUES,
+        // KHÔNG upload .srt mồ côi lên R2 (phụ đề đã có thể sinh lại tức thì qua API từ DB).
         Path source = tempDir.resolve("lecture_legacy.mp4");
         Files.writeString(source, "fake-video", StandardCharsets.UTF_8);
 
@@ -775,7 +776,10 @@ class VideoCutterSubtitleTest {
         }
         try {
             assertEquals(com.autocut.dto.Models.CutJobStatus.COMPLETED, done.status());
-            verify(mockR2).uploadFile(any(Path.class), argThat(key -> key.endsWith(".srt")));
+            Path mp4Path = Path.of(done.clips().get(0).localPath());
+            Path srtPath = mp4Path.resolveSibling(mp4Path.getFileName().toString().replace(".mp4", ".srt"));
+            assertTrue(Files.isRegularFile(srtPath), "Tệp phụ đề mềm .srt phải tồn tại cạnh .mp4 trên đĩa");
+            verify(mockR2, never()).uploadFile(any(Path.class), argThat(key -> key.endsWith(".srt")));
             assertNotNull(done.warnings());
             assertFalse(done.warnings().isEmpty(), "executeJob phải trả cảnh báo SUBTITLE_FAST_CUES trong CutJobResponse");
             assertEquals("SUBTITLE_FAST_CUES", done.warnings().get(0).get("code"));
@@ -991,8 +995,9 @@ class VideoCutterSubtitleTest {
     }
 
     @Test
-    void cutAllClips_exportSoftSubtitles_uploadsSiblingSrtToR2AlongWithMp4() throws Exception {
-        // Audit Pass #5 #1: luồng CutJobHandler (cutAllClips -> upsertVideoPart) phải đẩy .srt mềm lên R2 cạnh .mp4
+    void cutAllClips_exportSoftSubtitles_writesLocalSrtWithoutOrphanR2Upload() throws Exception {
+        // Review #1: luồng CutJobHandler ghi .srt mềm cạnh .mp4 trên đĩa và chỉ upload .mp4 lên R2,
+        // KHÔNG đẩy tệp .srt mồ côi không có cột lưu khoá trong DB lên R2.
         Path source = Files.writeString(tempDir.resolve("worker_r2_sub.mp4"), "fake-video", StandardCharsets.UTF_8);
 
         VideoCutter mockCutter = mock(VideoCutter.class);
@@ -1025,7 +1030,7 @@ class VideoCutterSubtitleTest {
         SubtitleService mockSub = mock(SubtitleService.class);
         SubtitleService realSub = new SubtitleService(null, null, null, null, null, new VideoProps(), new ObjectMapper());
         TranscriptDTO tr = new TranscriptDTO("worker_r2_sub.mp4", 15.0, List.of(
-                new Sentence("S0001", 0.5, 3.5, "Phụ đề đẩy lên R2 từ worker.")
+                new Sentence("S0001", 0.5, 3.5, "Phụ đề mềm lưu cạnh clip trên đĩa.")
         ));
         when(mockSub.loadTranscriptForVideoId(91L)).thenReturn(tr);
         when(mockSub.buildVideoCues(anyList())).thenAnswer(inv -> realSub.buildVideoCues(inv.getArgument(0)));
@@ -1049,20 +1054,10 @@ class VideoCutterSubtitleTest {
             assertEquals(1, outcome.clips().size());
             Path mp4Path = Path.of(outcome.clips().get(0).localPath());
             Path srtPath = mp4Path.resolveSibling(mp4Path.getFileName().toString().replace(".mp4", ".srt"));
-            assertTrue(Files.isRegularFile(srtPath));
+            assertTrue(Files.isRegularFile(srtPath), "Tệp phụ đề mềm .srt phải được ghi cạnh .mp4");
 
             verify(mockR2, times(1)).uploadFile(eq(mp4Path), eq("users/u91/cuts/" + mp4Path.getFileName()));
-            verify(mockR2, times(1)).uploadFile(eq(srtPath), eq("users/u91/cuts/" + srtPath.getFileName()));
-            verify(mockPartRepo, times(1)).save(any());
-
-            // Nếu upload .srt lên R2 bị lỗi mạng thì job và video_parts vẫn phải hoàn tất không gãy
-            reset(mockR2, mockPartRepo);
-            when(mockPartRepo.findByTopicIdOrderByPartNoAsc(700L)).thenReturn(List.of());
-            when(mockR2.uploadFile(eq(mp4Path), anyString())).thenReturn("https://r2.example/mp4");
-            when(mockR2.uploadFile(eq(srtPath), anyString())).thenThrow(new RuntimeException("R2 timeout"));
-
-            BatchVideoCutService.CutOutcome resilient = svc.cutAllClips(req, source.toFile(), 91L, () -> false, null, false);
-            assertEquals(1, resilient.clips().size());
+            verify(mockR2, never()).uploadFile(any(Path.class), argThat(key -> key.endsWith(".srt")));
             verify(mockPartRepo, times(1)).save(any());
         } finally {
             Path mp4Path = outcome.clips().isEmpty() ? null : Path.of(outcome.clips().get(0).localPath());

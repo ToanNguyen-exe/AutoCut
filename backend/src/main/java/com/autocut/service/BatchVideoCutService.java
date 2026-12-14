@@ -351,7 +351,6 @@ public class BatchVideoCutService {
                 File clipOutputFile = outputDir.resolve(clipFileName).toFile();
 
                 Path tempBurnSrt = null;
-                Path softSrtPath = null;
                 CutResult cutRes;
                 try {
                     Path burnSrtPath = null;
@@ -365,7 +364,6 @@ public class BatchVideoCutService {
                             Path softSrt = outputDir.resolve(srtFileName);
                             if (state.exportSoftSubtitles) {
                                 Files.writeString(softSrt, clipSub.srtContent(), StandardCharsets.UTF_8);
-                                softSrtPath = softSrt;
                                 if (state.burnSubtitles) {
                                     burnSrtPath = softSrt;
                                 }
@@ -403,14 +401,6 @@ public class BatchVideoCutService {
                             r2Url = r2Service.uploadFile(clipOutputFile.toPath(), r2Key);
                         } catch (Exception e) {
                             log.warn("[BatchVideoCutService] Không thể upload clip lên R2: {}", e.getMessage());
-                        }
-                        if (softSrtPath != null && Files.isRegularFile(softSrtPath)) {
-                            try {
-                                String srtKey = "users/" + safeUser + "/" + safeLesson + "/cuts/" + softSrtPath.getFileName();
-                                r2Service.uploadFile(softSrtPath, srtKey);
-                            } catch (Exception e) {
-                                log.warn("[BatchVideoCutService] Không thể upload tệp phụ đề .srt lên R2: {}", e.getMessage());
-                            }
                         }
                     }
 
@@ -625,7 +615,6 @@ public class BatchVideoCutService {
                     return;
                 }
                 Path tempBurnSrt = null;
-                Path softSrtPath = null;
                 try {
                     Path outputPath = clipOutputPath(request, idx + 1, seg);
                     Files.createDirectories(outputPath.getParent());
@@ -638,12 +627,11 @@ public class BatchVideoCutService {
                         totalFastCues.addAndGet(clipSub.fastCueCount());
                         if (clipSub.srtContent() != null && !clipSub.srtContent().isBlank()) {
                             String srtFileName = SubtitleService.replaceExtensionWithSrt(outputPath.getFileName().toString());
-                            Path candidateSoftSrt = outputPath.resolveSibling(srtFileName);
+                            Path softSrtPath = outputPath.resolveSibling(srtFileName);
                             if (wantSoft) {
-                                Files.writeString(candidateSoftSrt, clipSub.srtContent(), StandardCharsets.UTF_8);
-                                softSrtPath = candidateSoftSrt;
+                                Files.writeString(softSrtPath, clipSub.srtContent(), StandardCharsets.UTF_8);
                                 if (wantBurn) {
-                                    burnSrtPath = candidateSoftSrt;
+                                    burnSrtPath = softSrtPath;
                                 }
                             } else if (wantBurn) {
                                 tempBurnSrt = outputPath.resolveSibling(".burn_" + srtFileName);
@@ -690,7 +678,7 @@ public class BatchVideoCutService {
                     // Ghi video_parts ngay; lỗi DB không được làm hỏng job vì clip
                     // đã nằm trên đĩa rồi.
                     try {
-                        upsertVideoPart(videoId, idx + 1, seg, outputPath, fileSize, softSrtPath);
+                        upsertVideoPart(videoId, idx + 1, seg, outputPath, fileSize);
                     } catch (Exception ex) {
                         log.warn("[BatchVideoCutService] Job {}: không ghi được video_parts cho clip {}: {}",
                                 request.lesson(), idx + 1, ex.getMessage());
@@ -837,10 +825,6 @@ public class BatchVideoCutService {
      * qua, vì {@code video_parts.topic_id} là NOT NULL và không suy ra được.
      */
     public void upsertVideoPart(Long videoId, int partNo, Segment seg, Path outputPath, long fileSize) {
-        upsertVideoPart(videoId, partNo, seg, outputPath, fileSize, null);
-    }
-
-    public void upsertVideoPart(Long videoId, int partNo, Segment seg, Path outputPath, long fileSize, Path softSrtPath) {
         if (videoId == null || topicRepository == null || videoPartRepository == null) {
             return;
         }
@@ -876,15 +860,6 @@ public class BatchVideoCutService {
                 // đòi file_size > 0, còn r2_key thật là việc của F11 khi upload xong.
                 log.warn("[BatchVideoCutService] Không đẩy được clip {} lên R2: {}",
                         outputPath.getFileName(), ex.getMessage());
-            }
-            if (softSrtPath != null && Files.isRegularFile(softSrtPath)) {
-                try {
-                    String srtR2Key = "users/" + safeUser + "/cuts/" + softSrtPath.getFileName();
-                    r2Service.uploadFile(softSrtPath, srtR2Key);
-                } catch (Exception ex) {
-                    log.warn("[BatchVideoCutService] Không đẩy được tệp phụ đề {} lên R2: {}",
-                            softSrtPath.getFileName(), ex.getMessage());
-                }
             }
         }
 
