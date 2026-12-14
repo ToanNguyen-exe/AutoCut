@@ -17,6 +17,7 @@ import {
 interface ReviewTableProps {
   segments: Segment[];
   activeSegmentId?: string;
+  canEditSegments?: boolean;
   onUpdateSegments: (newSegments: Segment[]) => void;
   onPreviewSegment: (start: number, segmentId: string) => void;
 }
@@ -34,6 +35,7 @@ const SECTION_OPTIONS = [
 export const ReviewTable: React.FC<ReviewTableProps> = ({
   segments,
   activeSegmentId,
+  canEditSegments = true,
   onUpdateSegments,
   onPreviewSegment,
 }) => {
@@ -176,13 +178,15 @@ export const ReviewTable: React.FC<ReviewTableProps> = ({
           </p>
         </div>
 
-        <button
-          onClick={handleAddNewSegment}
-          className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition"
-        >
-          <Plus className="w-3.5 h-3.5" />
-          <span>Thêm phân đoạn</span>
-        </button>
+        {canEditSegments && (
+          <button
+            onClick={handleAddNewSegment}
+            className="flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Thêm phân đoạn</span>
+          </button>
+        )}
       </div>
 
       {/* Main Table */}
@@ -237,10 +241,11 @@ export const ReviewTable: React.FC<ReviewTableProps> = ({
                     <td className="py-3 px-3">
                       <select
                         value={seg.section}
+                        disabled={!canEditSegments}
                         onChange={(e) =>
                           handleFieldChange(idx, "section", e.target.value)
                         }
-                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 transition shadow-2xs font-bold"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs text-slate-800 focus:outline-none focus:border-indigo-500 transition shadow-2xs font-bold disabled:opacity-65 disabled:cursor-not-allowed"
                       >
                         {SECTION_OPTIONS.map((opt) => (
                           <option key={opt} value={opt}>
@@ -255,10 +260,11 @@ export const ReviewTable: React.FC<ReviewTableProps> = ({
                       <input
                         type="text"
                         value={seg.topic}
+                        disabled={!canEditSegments}
                         onChange={(e) =>
                           handleFieldChange(idx, "topic", e.target.value)
                         }
-                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-indigo-500 transition font-bold shadow-2xs"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs text-slate-900 focus:outline-none focus:border-indigo-500 transition font-bold shadow-2xs disabled:opacity-65 disabled:cursor-not-allowed"
                       />
                       <div className="text-[11px] text-slate-500 mt-0.5 font-mono">
                         slug: {seg.slug}
@@ -271,11 +277,12 @@ export const ReviewTable: React.FC<ReviewTableProps> = ({
                         type="text"
                         defaultValue={formatTime(seg.start)}
                         key={`start-${seg.id}-${seg.start}`}
+                        disabled={!canEditSegments}
                         onBlur={(e) =>
                           handleFieldChange(idx, "start", e.target.value)
                         }
                         placeholder="mm:ss"
-                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-indigo-500 transition text-center shadow-2xs font-bold"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-indigo-500 transition text-center shadow-2xs font-bold disabled:opacity-65 disabled:cursor-not-allowed"
                       />
                       <div className="text-[10px] text-slate-500 text-center font-mono font-medium">
                         {seg.start_id}
@@ -288,11 +295,12 @@ export const ReviewTable: React.FC<ReviewTableProps> = ({
                         type="text"
                         defaultValue={formatTime(seg.end)}
                         key={`end-${seg.id}-${seg.end}`}
+                        disabled={!canEditSegments}
                         onBlur={(e) =>
                           handleFieldChange(idx, "end", e.target.value)
                         }
                         placeholder="mm:ss"
-                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-indigo-500 transition text-center shadow-2xs font-bold"
+                        className="w-full bg-slate-50 border border-slate-300 rounded-md px-2.5 py-1.5 text-xs font-mono text-slate-900 focus:outline-none focus:border-indigo-500 transition text-center shadow-2xs font-bold disabled:opacity-65 disabled:cursor-not-allowed"
                       />
                       <div className="text-[10px] text-slate-500 text-center font-mono font-medium">
                         {seg.end_id}
@@ -347,7 +355,7 @@ export const ReviewTable: React.FC<ReviewTableProps> = ({
                           <Play className="w-3.5 h-3.5" />
                         </button>
 
-                        {idx < segments.length - 1 && (
+                        {canEditSegments && idx < segments.length - 1 && (
                           <button
                             onClick={() => handleMergeNext(idx)}
                             title="Gộp với đoạn kế tiếp"
@@ -357,13 +365,15 @@ export const ReviewTable: React.FC<ReviewTableProps> = ({
                           </button>
                         )}
 
-                        <button
-                          onClick={() => handleDelete(idx)}
-                          title="Xóa phân đoạn này"
-                          className="p-1.5 rounded-lg bg-rose-100 text-rose-700 hover:bg-rose-600 hover:text-white transition"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        {canEditSegments && (
+                          <button
+                            onClick={() => handleDelete(idx)}
+                            title="Xóa phân đoạn này"
+                            className="p-1.5 rounded-lg bg-rose-100 text-rose-700 hover:bg-rose-600 hover:text-white transition"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
                       </div>
                     </td>
                   </tr>

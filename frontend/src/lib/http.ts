@@ -17,6 +17,11 @@ export interface BackendUserDto {
   email: string;
   full_name?: string;
   role?: string;
+  role_name?: string;
+  permissions?: {
+    visibility?: string[];
+    features?: string[];
+  };
   storage_used_bytes?: number;
   storage_limit_bytes?: number;
   must_change_password?: boolean;

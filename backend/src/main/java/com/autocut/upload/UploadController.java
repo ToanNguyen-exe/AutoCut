@@ -1,6 +1,9 @@
 package com.autocut.upload;
 
 import com.autocut.auth.AuthPrincipal;
+import com.autocut.auth.RolePermissionCatalog;
+import com.autocut.auth.RolePermissionService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
@@ -16,14 +19,27 @@ import java.util.*;
 public class UploadController {
 
     private final UploadService uploadService;
+    private RolePermissionService rolePermissionService;
 
     public UploadController(UploadService uploadService) {
         this.uploadService = uploadService;
     }
 
+    @Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
+    }
+
+    private void requireUploadPermission(AuthPrincipal principal) {
+        if (rolePermissionService != null) {
+            rolePermissionService.requireFeature(principal, RolePermissionCatalog.FEATURE_UPLOAD_VIDEO);
+        }
+    }
+
     @PostMapping
     public ResponseEntity<?> initUpload(@RequestBody Map<String, Object> payload,
                                         @AuthenticationPrincipal AuthPrincipal principal) {
+        requireUploadPermission(principal);
         String fileName = payload.get("fileName") != null ? String.valueOf(payload.get("fileName")) : "";
         long fileSize = payload.get("fileSize") instanceof Number n ? n.longValue() : 0L;
         String contentType = payload.get("contentType") != null ? String.valueOf(payload.get("contentType")) : "";
@@ -47,6 +63,7 @@ public class UploadController {
     public ResponseEntity<?> presignParts(@PathVariable UUID id,
                                           @RequestBody Map<String, Object> payload,
                                           @AuthenticationPrincipal AuthPrincipal principal) {
+        requireUploadPermission(principal);
         Long requesterId = principal != null ? principal.userId() : null;
         boolean isAdmin = principal != null && "ADMIN".equalsIgnoreCase(principal.role());
 
@@ -65,6 +82,7 @@ public class UploadController {
     @PostMapping("/{id}/complete")
     public ResponseEntity<?> complete(@PathVariable UUID id,
                                       @AuthenticationPrincipal AuthPrincipal principal) {
+        requireUploadPermission(principal);
         Long requesterId = principal != null ? principal.userId() : null;
         boolean isAdmin = principal != null && "ADMIN".equalsIgnoreCase(principal.role());
         return ResponseEntity.ok(uploadService.completeUpload(id, requesterId, isAdmin));
@@ -73,6 +91,7 @@ public class UploadController {
     @DeleteMapping("/{id}")
     public ResponseEntity<?> abort(@PathVariable UUID id,
                                    @AuthenticationPrincipal AuthPrincipal principal) {
+        requireUploadPermission(principal);
         Long requesterId = principal != null ? principal.userId() : null;
         boolean isAdmin = principal != null && "ADMIN".equalsIgnoreCase(principal.role());
         uploadService.abortUpload(id, requesterId, isAdmin);

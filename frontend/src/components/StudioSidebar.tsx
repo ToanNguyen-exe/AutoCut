@@ -19,6 +19,12 @@ import {
 interface StudioSidebarProps {
   activeTab: "studio" | "table";
   isVisible?: boolean;
+  canViewStudio?: boolean;
+  canViewReviewTable?: boolean;
+  canViewLibrary?: boolean;
+  canViewAiChat?: boolean;
+  canViewTimeline?: boolean;
+  canViewTranscript?: boolean;
   onTabChange: (tab: "studio" | "table") => void;
   onOpenTranscriptDrawer: () => void;
   onOpenVideoLibrary?: () => void;
@@ -28,6 +34,12 @@ interface StudioSidebarProps {
 export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   activeTab,
   isVisible = true,
+  canViewStudio = true,
+  canViewReviewTable = true,
+  canViewLibrary = true,
+  canViewAiChat = true,
+  canViewTimeline = true,
+  canViewTranscript = true,
   onTabChange,
   onOpenTranscriptDrawer,
   onOpenVideoLibrary,
@@ -47,32 +59,36 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
       {/* Top icon group */}
       <div className="flex flex-col items-center gap-2.5 w-full">
         {/* Studio View */}
-        <button
-          tabIndex={controlTabIndex}
-          onClick={() => onTabChange("studio")}
-          title="Studio Dựng Video (Giao diện chính)"
-          className={`p-2.5 rounded-xl transition ${
-            activeTab === "studio"
-              ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-700/60 shadow-2xs"
-              : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10"
-          }`}
-        >
-          <Home className="w-5 h-5" />
-        </button>
+        {canViewStudio && (
+          <button
+            tabIndex={controlTabIndex}
+            onClick={() => onTabChange("studio")}
+            title="Studio Dựng Video (Giao diện chính)"
+            className={`p-2.5 rounded-xl transition ${
+              activeTab === "studio"
+                ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-700/60 shadow-2xs"
+                : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10"
+            }`}
+          >
+            <Home className="w-5 h-5" />
+          </button>
+        )}
 
         {/* Table Review View (B9) */}
-        <button
-          tabIndex={controlTabIndex}
-          onClick={() => onTabChange("table")}
-          title="Bảng Duyệt Phân Đoạn (B9)"
-          className={`p-2.5 rounded-xl transition ${
-            activeTab === "table"
-              ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-700/60 shadow-2xs"
-              : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10"
-          }`}
-        >
-          <TableProperties className="w-5 h-5" />
-        </button>
+        {canViewReviewTable && (
+          <button
+            tabIndex={controlTabIndex}
+            onClick={() => onTabChange("table")}
+            title="Bảng Duyệt Phân Đoạn (B9)"
+            className={`p-2.5 rounded-xl transition ${
+              activeTab === "table"
+                ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-700/60 shadow-2xs"
+                : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10"
+            }`}
+          >
+            <TableProperties className="w-5 h-5" />
+          </button>
+        )}
 
         <div className="w-6 h-[1px] bg-slate-200/80 dark:bg-white/10 my-0.5" />
 
@@ -86,44 +102,52 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
         </button>
 
         {/* Transcript document */}
-        <button
-          tabIndex={controlTabIndex}
-          onClick={onOpenTranscriptDrawer}
-          title="Tra cứu Transcript Whisper (B2)"
-          className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition relative"
-        >
-          <FileText className="w-5 h-5" />
-          <span className="w-2 h-2 rounded-full bg-indigo-600 absolute top-1.5 right-1.5" />
-        </button>
+        {canViewTranscript && (
+          <button
+            tabIndex={controlTabIndex}
+            onClick={onOpenTranscriptDrawer}
+            title="Tra cứu Transcript Whisper (B2)"
+            className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition relative"
+          >
+            <FileText className="w-5 h-5" />
+            <span className="w-2 h-2 rounded-full bg-indigo-600 absolute top-1.5 right-1.5" />
+          </button>
+        )}
 
         {/* Audio Waveform */}
-        <button
-          tabIndex={controlTabIndex}
-          title="Khoảng lặng âm thanh & Điểm cắt (B3)"
-          className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition"
-        >
-          <AudioWaveform className="w-5 h-5" />
-        </button>
+        {canViewTimeline && (
+          <button
+            tabIndex={controlTabIndex}
+            title="Khoảng lặng âm thanh & Điểm cắt (B3)"
+            className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition"
+          >
+            <AudioWaveform className="w-5 h-5" />
+          </button>
+        )}
 
         {/* Bot AI */}
-        <button
-          tabIndex={controlTabIndex}
-          title="Trợ lý LLM Phân đoạn"
-          className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition"
-        >
-          <Bot className="w-5 h-5" />
-        </button>
+        {canViewAiChat && (
+          <button
+            tabIndex={controlTabIndex}
+            title="Trợ lý LLM Phân đoạn"
+            className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition"
+          >
+            <Bot className="w-5 h-5" />
+          </button>
+        )}
 
         {/* Video Library Drawer */}
-        <button
-          tabIndex={controlTabIndex}
-          onClick={onOpenVideoLibrary}
-          title="Kho Video Dự Án (Đã sửa, Chưa sửa, Mới thêm)"
-          className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition relative group"
-        >
-          <Film className="w-5 h-5 text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition" />
-          <span className="w-2 h-2 rounded-full bg-emerald-500 absolute top-1.5 right-1.5 ring-2 ring-white/50" />
-        </button>
+        {canViewLibrary && (
+          <button
+            tabIndex={controlTabIndex}
+            onClick={onOpenVideoLibrary}
+            title="Kho Video Dự Án (Đã sửa, Chưa sửa, Mới thêm)"
+            className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition relative group"
+          >
+            <Film className="w-5 h-5 text-indigo-600 dark:text-indigo-400 group-hover:scale-110 transition" />
+            <span className="w-2 h-2 rounded-full bg-emerald-500 absolute top-1.5 right-1.5 ring-2 ring-white/50" />
+          </button>
+        )}
 
         {/* Subtitles */}
         <button
