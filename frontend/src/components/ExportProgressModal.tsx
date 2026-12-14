@@ -148,7 +148,8 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
   };
 
   const handleDownloadZip = async () => {
-    const lName = lessonTitle || videoTitle || "clips";
+    const rawLesson = lessonTitle || videoTitle || "clips";
+    const lName = rawLesson.replace(/[\\/]+/g, "_").replace(/\.\./g, "_").trim() || "clips";
     const pathsToZip =
       downloadSelectedPaths.length > 0
         ? downloadSelectedPaths
@@ -157,6 +158,13 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
       pathsToZip.length > 0
         ? await resolveProtectedDownloadSelectedZipUrl(lName, pathsToZip)
         : await resolveProtectedDownloadZipUrl(lName);
+    if (!url) {
+      setDownloadError(
+        "Không tạo được vé tải xuống (.zip). Phiên đăng nhập có thể đã hết hạn — hãy đăng nhập lại rồi thử lại."
+      );
+      return;
+    }
+    setDownloadError(null);
     const cleanName = lName.replace(/[^a-zA-Z0-9_.-]/g, "_");
     triggerBrowserDownload(url, `${cleanName}_exported_clips.zip`);
   };
