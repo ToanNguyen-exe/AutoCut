@@ -3,6 +3,7 @@
 import React from "react";
 import {
   Home,
+  Sparkles,
   Wand2,
   FileText,
   Film,
@@ -13,13 +14,13 @@ import {
 } from "lucide-react";
 
 interface StudioSidebarProps {
-  activeTab: "studio" | "table";
+  activeTab: "studio" | "table" | "highlight";
   isVisible?: boolean;
   canViewStudio?: boolean;
   canViewReviewTable?: boolean;
   canViewLibrary?: boolean;
   canViewTranscript?: boolean;
-  onTabChange: (tab: "studio" | "table") => void;
+  onTabChange: (tab: "studio" | "table" | "highlight") => void;
   onOpenTranscriptDrawer: () => void;
   onOpenVideoLibrary?: () => void;
   onToggleVisibility?: () => void;
@@ -63,6 +64,23 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
             }`}
           >
             <Home className="w-5 h-5" />
+          </button>
+        )}
+
+        {/* Highlight Video Player View */}
+        {canViewStudio && (
+          <button
+            tabIndex={controlTabIndex}
+            onClick={() => onTabChange("highlight")}
+            title="Trình phát Video Highlight (AI)"
+            aria-label="Trình phát Video Highlight (AI)"
+            className={`p-2.5 rounded-xl transition cursor-pointer ${
+              activeTab === "highlight"
+                ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-700/60 shadow-2xs"
+                : "text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10"
+            }`}
+          >
+            <Sparkles className="w-5 h-5" />
           </button>
         )}
 

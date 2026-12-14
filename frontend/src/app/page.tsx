@@ -48,7 +48,9 @@ import { StudioHeader } from "@/components/StudioHeader";
 import { DEFAULT_BG_COLOR, applyWebBackgroundColor } from "@/components/ThemeColorPicker";
 import { VideoLibraryColumn, LibraryVideoCard, PASTEL_GRADIENTS } from "@/components/VideoLibraryColumn";
 import { VideoCanvasViewport } from "@/components/VideoCanvasViewport";
+import { HighlightPlayerView } from "@/components/HighlightPlayerView";
 import { AiAssistantChatPanel } from "@/components/AiAssistantChatPanel";
+import { rankHighlightSegments } from "@/lib/highlightReel";
 import { StudioTimeline } from "@/components/StudioTimeline";
 import { SegmentDetailModal } from "@/components/SegmentDetailModal";
 import { ReviewTable } from "@/components/ReviewTable";
@@ -71,7 +73,7 @@ import {
 } from "@/lib/videoLibrary";
 import { getVideoBlob } from "@/lib/videoStorage";
 import { recalculateParts, slugify, formatTime, generateSegmentsFromSentences } from "@/lib/utils";
-import { CheckCircle2, AlertCircle } from "lucide-react";
+import { CheckCircle2, AlertCircle, Sparkles, Play } from "lucide-react";
 
 // Dữ liệu chuẩn theo Bài 08 - Ép kiểu dữ liệu Python matching reference image
 const BAI08_SEGMENTS_DATA: SegmentsData = {
@@ -253,7 +255,14 @@ function normalizeTranscript(trans: TranscriptData | undefined, totalDur: number
 export default function Home() {
   const router = useRouter();
   const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [activeTab, setActiveTab] = useState<"studio" | "table">("studio");
+  const [activeTab, setActiveTab] = useState<"studio" | "table" | "highlight">("studio");
+  const [manualHighlightOverrides, setManualHighlightOverrides] = useState<Record<string, boolean>>({});
+  const [highlightAutoPlayNonce, setHighlightAutoPlayNonce] = useState<number>(0);
+  const [highlightReadyBanner, setHighlightReadyBanner] = useState<{
+    segmentCount: number;
+    highlightCount: number;
+    durationSec: number;
+  } | null>(null);
 
   const canViewStudio = hasVisibilityPermission(currentUser, "view_studio");
   const canViewReviewTable = hasVisibilityPermission(currentUser, "view_review_table");
@@ -271,7 +280,7 @@ export default function Home() {
   const canExportJson = hasFeaturePermission(currentUser, "export_json");
 
   useEffect(() => {
-    if (activeTab === "studio" && !canViewStudio && canViewReviewTable) {
+    if ((activeTab === "studio" || activeTab === "highlight") && !canViewStudio && canViewReviewTable) {
       setActiveTab("table");
     } else if (activeTab === "table" && !canViewReviewTable && canViewStudio) {
       setActiveTab("studio");
@@ -1364,6 +1373,19 @@ export default function Home() {
       setUndoStack([]);
       setRedoStack([]);
       setCheckedTimelineIds([]);
+      setManualHighlightOverrides({});
+      const uploadHighlights = rankHighlightSegments(
+        newVideo.segmentsData.segments,
+        newVideo.transcript
+      ).highlights;
+      setHighlightReadyBanner({
+        segmentCount: newVideo.segmentsData.segments.length,
+        highlightCount: uploadHighlights.length,
+        durationSec: uploadHighlights.reduce(
+          (sum, h) => sum + Math.max(0, h.segment.end - h.segment.start),
+          0
+        ),
+      });
       setCurrentTime(0);
       setIsPlaying(true);
 
@@ -1398,6 +1420,8 @@ export default function Home() {
     };
 
     // Đặt mode = "raw" (Chưa phân tích)
+    setManualHighlightOverrides({});
+    setHighlightReadyBanner(null);
     setData({
       videoId: newVideo.videoId,
       video: newVideo.name,
@@ -1795,6 +1819,20 @@ export default function Home() {
       setLibraryCards(syncLibraryCardsFromLibrary(getLibraryVideos()));
       setUndoStack([]);
       setRedoStack([]);
+      setManualHighlightOverrides({});
+      const nextHighlights = rankHighlightSegments(normalizedSegs, {
+        video: data.video,
+        duration: calculatedTotal,
+        sentences: allSentences,
+      }).highlights;
+      setHighlightReadyBanner({
+        segmentCount: normalizedSegs.length,
+        highlightCount: nextHighlights.length,
+        durationSec: nextHighlights.reduce(
+          (sum, h) => sum + Math.max(0, h.segment.end - h.segment.start),
+          0
+        ),
+      });
       analysisSettled = true;
       await finishAnalysisProgress(
         `Đã hoàn tất phân tích ${normalizedSegs.length} phân đoạn và bóc băng ${allSentences.length} câu thoại!`
@@ -2141,6 +2179,8 @@ export default function Home() {
       }
 
       setExternalVideoUrl(playableUrl);
+      setManualHighlightOverrides({});
+      setHighlightReadyBanner(null);
       setCurrentVideoHash(
         extractSha256FromStreamUrl(card.url) ||
         extractSha256FromStreamUrl(playableUrl) ||
@@ -2382,6 +2422,32 @@ export default function Home() {
               </p>
             </div>
           </div>
+        ) : activeTab === "highlight" && canViewStudio ? (
+          <HighlightPlayerView
+            key={`hl_${data.video}`}
+            segments={data.segments}
+            transcript={transcript}
+            videoTitle={data.video}
+            externalVideoUrl={externalVideoUrl}
+            joinedVideos={joinedVideos}
+            totalDuration={totalDuration}
+            manualHighlights={manualHighlightOverrides}
+            autoPlaySignal={highlightAutoPlayNonce}
+            isAnalyzing={isAnalyzing}
+            analysisProgress={analysisProgress}
+            analysisStep={analysisStep}
+            onToggleHighlight={(segId, nextPinned) =>
+              setManualHighlightOverrides((prev) => ({ ...prev, [segId]: nextPinned }))
+            }
+            onResetManualHighlights={() => setManualHighlightOverrides({})}
+            onSwitchToStudio={() => setActiveTab("studio")}
+            onOpenSegmentInStudio={(seg) => {
+              setActiveSegmentId(seg.id);
+              handleSeek(seg.start);
+              setActiveTab("studio");
+            }}
+            onAnalyzeAI={canAiAnalyze ? handleStartAnalyzeAI : undefined}
+          />
         ) : activeTab === "studio" && canViewStudio ? (
           /* Studio View: LEFT: Video Library Column, CENTER: Large Video Canvas, RIGHT: AI Assistant Chat Panel */
           <div className="flex-1 flex overflow-hidden min-h-0 bg-transparent">
@@ -2497,6 +2563,43 @@ export default function Home() {
           </div>
         )}
 
+        {/* Post-AI Highlight Ready Banner */}
+        {canViewStudio && highlightReadyBanner && activeTab !== "highlight" && (
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-2xl bg-slate-900/95 dark:bg-slate-950/95 text-white border border-indigo-400/50 shadow-2xl backdrop-blur-md flex items-center gap-3 text-xs animate-in fade-in duration-200">
+            <div className="w-7 h-7 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center text-indigo-300 shrink-0">
+              <Sparkles className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0">
+              <span className="font-semibold">
+                AI đã chọn lọc {highlightReadyBanner.highlightCount} đoạn Highlight (
+                {formatTime(highlightReadyBanner.durationSec)}) từ{" "}
+                {highlightReadyBanner.segmentCount} phân đoạn
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setHighlightReadyBanner(null);
+                setIsPlaying(false);
+                setActiveTab("highlight");
+                setHighlightAutoPlayNonce((n) => n + 1);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Phát Highlight ngay</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setHighlightReadyBanner(null)}
+              aria-label="Đóng thông báo Highlight"
+              className="p-1 text-slate-400 hover:text-white transition cursor-pointer"
+            >
+              ✕
+            </button>
+          </div>
+        )}
+
         {/* Floating Notification Toast */}
         {notification && (
           <div
@@ -2524,7 +2627,7 @@ export default function Home() {
       </div>
 
       {/* Bottom Multi-Track Timeline & Transport Bar */}
-      {canViewTimeline && (
+      {canViewTimeline && activeTab !== "highlight" && (
         <StudioTimeline
           segments={data.segments}
           currentTime={currentTime}
