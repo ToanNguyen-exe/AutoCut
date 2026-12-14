@@ -74,6 +74,7 @@ public class AdminUserController {
 
         String rawRole = body != null && body.get("role") != null ? String.valueOf(body.get("role")) : "";
         String normalizedRole = rawRole.trim().toUpperCase(Locale.ROOT);
+
         boolean validRole = rolePermissionService != null
                 ? rolePermissionService.roleExists(normalizedRole)
                 : VALID_ROLES.contains(normalizedRole);
@@ -107,7 +108,35 @@ public class AdminUserController {
             }
         }
 
+        // F02: chặn leo thang quyền. Đặt SAU chốt "admin cuối cùng" để ca nguy hiểm
+        // nhất vẫn trả đúng mã CANNOT_DEMOTE_LAST_ADMIN.
+        // Lỗ hổng gốc: người có manage_users_roles (không phải ADMIN) PATCH role của
+        // chính mình thành ADMIN là lên toàn quyền; đã tái hiện được trước khi vá.
+        if (principal != null && principal.userId() != null
+                && principal.userId().equals(target.getId())) {
+            throw new AuthException(
+                    HttpStatus.FORBIDDEN,
+                    "CANNOT_CHANGE_OWN_ROLE",
+                    "Không thể tự đổi vai trò của chính mình. Nhờ quản trị viên khác thực hiện."
+            );
+        }
+
         String previousRole = normalizeStoredRole(target.getRole());
+
+        // Chỉ ADMIN thật mới được cấp/thu role ADMIN. Người có manage_users_roles vẫn
+        // quản lý được user thường, nhưng không đụng tới ADMIN — nếu không thì quyền
+        // đó ngang với ADMIN mà không ai gọi tên.
+        boolean callerIsSystemAdmin = principal != null && "ADMIN".equalsIgnoreCase(principal.role());
+        if ("ADMIN".equals(normalizedRole) && !callerIsSystemAdmin
+                && !"ADMIN".equals(previousRole)) {
+            throw new AuthException(
+                    HttpStatus.FORBIDDEN,
+                    "CANNOT_ASSIGN_ADMIN",
+                    "Chỉ quản trị viên hệ thống mới được cấp vai trò ADMIN."
+            );
+        }
+
+
         target.setRole(normalizedRole);
         UserEntity saved = userRepository.save(target);
         if (auditService != null) {

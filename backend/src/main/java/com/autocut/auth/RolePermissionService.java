@@ -169,6 +169,26 @@ public class RolePermissionService {
             String rawDescription,
             List<String> rawVisibility,
             List<String> rawFeatures) {
+        return createRole(null, rawCode, rawName, rawDescription, rawVisibility, rawFeatures);
+    }
+
+    /**
+     * Tạo vai trò mới, có kiểm quyền của người tạo.
+     *
+     * <p>Luật: không ai được cấp cho vai trò mới một quyền mà chính mình không có.
+     * Không có luật này thì một vai trò chỉ có {@code manage_users_roles} tạo được
+     * vai trò đủ 8 quyền, rồi tự gán cho mình — leo thang ngay trong một bước.
+     *
+     * <p>{@code caller == null} là đường gọi nội bộ (test, seed) — bỏ qua kiểm.
+     */
+    @Transactional
+    public RoleView createRole(
+            AuthPrincipal caller,
+            String rawCode,
+            String rawName,
+            String rawDescription,
+            List<String> rawVisibility,
+            List<String> rawFeatures) {
 
         String name = rawName != null ? rawName.trim() : "";
         if (name.isEmpty()) {
@@ -194,6 +214,21 @@ public class RolePermissionService {
         List<String> visibility = RolePermissionCatalog.validateVisibilityKeys(rawVisibility);
         List<String> features = RolePermissionCatalog.validateFeatureKeys(rawFeatures);
 
+        // Chống leo thang: người tạo chỉ được cấp những quyền chính mình đang có.
+        if (caller != null && !"ADMIN".equalsIgnoreCase(caller.role())) {
+            RolePermissionCatalog.RolePermissionsSet own = permissionsForRole(caller.role());
+            List<String> excess = new java.util.ArrayList<>();
+            visibility.stream().filter(k -> !own.visibility().contains(k)).forEach(excess::add);
+            features.stream().filter(k -> !own.features().contains(k)).forEach(excess::add);
+            if (!excess.isEmpty()) {
+                throw new AuthException(
+                        HttpStatus.FORBIDDEN,
+                        "CANNOT_GRANT_MISSING_PERMISSION",
+                        "Không thể cấp quyền mà bạn không có: " + String.join(", ", excess)
+                );
+            }
+        }
+
         SystemRoleEntity entity = new SystemRoleEntity(
                 code,
                 name,
@@ -213,6 +248,18 @@ public class RolePermissionService {
             String rawDescription,
             List<String> rawVisibility,
             List<String> rawFeatures) {
+        return updateRole(null, rawCode, rawName, rawDescription, rawVisibility, rawFeatures);
+    }
+
+    /** Sửa vai trò, có kiểm quyền của người sửa — cùng luật với {@link #createRole}. */
+    @Transactional
+    public RoleView updateRole(
+            AuthPrincipal caller,
+            String rawCode,
+            String rawName,
+            String rawDescription,
+            List<String> rawVisibility,
+            List<String> rawFeatures) {
 
         String code = normalizeExistingRoleCode(rawCode);
         SystemRoleEntity entity = roleRepository.findByCodeIgnoreCase(code)
@@ -224,6 +271,21 @@ public class RolePermissionService {
 
         List<String> visibility = RolePermissionCatalog.validateVisibilityKeys(rawVisibility);
         List<String> features = RolePermissionCatalog.validateFeatureKeys(rawFeatures);
+
+        // Cùng luật chống leo thang như createRole: chỉ được cấp quyền mình đang có.
+        if (caller != null && !"ADMIN".equalsIgnoreCase(caller.role())) {
+            RolePermissionCatalog.RolePermissionsSet own = permissionsForRole(caller.role());
+            List<String> excess = new java.util.ArrayList<>();
+            visibility.stream().filter(k -> !own.visibility().contains(k)).forEach(excess::add);
+            features.stream().filter(k -> !own.features().contains(k)).forEach(excess::add);
+            if (!excess.isEmpty()) {
+                throw new AuthException(
+                        HttpStatus.FORBIDDEN,
+                        "CANNOT_GRANT_MISSING_PERMISSION",
+                        "Không thể cấp quyền mà bạn không có: " + String.join(", ", excess)
+                );
+            }
+        }
 
         if ("ADMIN".equalsIgnoreCase(entity.getCode())) {
             boolean keepsAdminView = visibility.contains(RolePermissionCatalog.VIEW_ADMIN);

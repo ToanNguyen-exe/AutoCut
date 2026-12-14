@@ -183,16 +183,30 @@ class FlywayBaselineTest {
     }
 
     @Test
-    @DisplayName("application.properties bỏ qua được migration ở tương lai (FUTURE_SUCCESS) khi dùng chung DB")
-    void ignoresFutureMigrationInSharedDatabase() throws Exception {
-        Properties props = new Properties();
+    @DisplayName("Cấu hình chung KHÔNG che migration tương lai; chỉ profile dev mới che")
+    void futureMigrationTolerationIsDevOnly() throws Exception {
+        Properties base = new Properties();
         try (InputStream is = getClass().getClassLoader().getResourceAsStream("application.properties")) {
             Assertions.assertNotNull(is, "Phải tìm thấy application.properties");
-            props.load(is);
+            base.load(is);
         }
-        String rawPatterns = props.getProperty("spring.flyway.ignore-migration-patterns", "");
-        String[] patterns = rawPatterns.split(",");
+        String basePatterns = base.getProperty("spring.flyway.ignore-migration-patterns", "");
+        Assertions.assertFalse(basePatterns.contains("future"),
+                "application.properties không được chứa *:future — nó che luôn trường hợp nhánh "
+                        + "có ít migration hơn DB, khiến migration không được áp mà không báo gì. "
+                        + "Hiện tại: " + basePatterns);
 
+        Properties dev = new Properties();
+        try (InputStream is = getClass().getClassLoader().getResourceAsStream("application-dev.properties")) {
+            Assertions.assertNotNull(is, "Phải tìm thấy application-dev.properties (nơi duy nhất được phép có *:future)");
+            dev.load(is);
+        }
+        String devPatterns = dev.getProperty("spring.flyway.ignore-migration-patterns", "");
+        Assertions.assertTrue(devPatterns.contains("future"),
+                "application-dev.properties phải chứa *:future để dùng chung DB Neon giữa các nhánh. "
+                        + "Hiện tại: " + devPatterns);
+
+        // Và *:future thật sự có tác dụng khi được bật — kiểm bằng Flyway thật.
         DataSource ds = freshDb("f13_future_toleration");
         flyway(ds).migrate();
 
@@ -206,12 +220,12 @@ class FlywayBaselineTest {
                 .dataSource(ds)
                 .locations("classpath:db/migration")
                 .outOfOrder(true)
-                .ignoreMigrationPatterns(patterns)
+                .ignoreMigrationPatterns(devPatterns.split(","))
                 .load()
                 .validateWithResult();
 
         Assertions.assertTrue(val.validationSuccessful,
-                "ignore-migration-patterns phải bỏ qua cả migration tương lai từ nhánh khác: "
+                "Khi bật *:future (profile dev) phải bỏ qua được migration tương lai: "
                         + (val.errorDetails != null ? val.errorDetails.errorMessage : ""));
     }
 }

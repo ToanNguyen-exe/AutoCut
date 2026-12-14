@@ -69,7 +69,7 @@ public class AdminRoleController {
         List<String> features = readStringList(body.get("features"));
 
         RolePermissionService.RoleView created = rolePermissionService.createRole(
-                code, name, description, visibility, features
+                principal, code, name, description, visibility, features
         );
         if (auditService != null) {
             auditService.record(principal, AuditAction.USER_ROLE_CHANGED, "ROLE", created.code(),
@@ -99,7 +99,7 @@ public class AdminRoleController {
         List<String> features = readStringList(body.get("features"));
 
         RolePermissionService.RoleView updated = rolePermissionService.updateRole(
-                code, name, description, visibility, features
+                principal, code, name, description, visibility, features
         );
         if (auditService != null) {
             auditService.record(principal, AuditAction.USER_ROLE_CHANGED, "ROLE", updated.code(),
