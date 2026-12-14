@@ -469,5 +469,3 @@ def test_post_processor_mixed_words_merge_and_normalize_word_order():
     assert merged[0]["start"] == 0.0 and merged[0]["end"] == 2.0
     assert merged[1]["start"] == 2.1 and merged[1]["end"] == 4.0
     assert len(merged[1]["words"]) == 4
-
-

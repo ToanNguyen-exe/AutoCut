@@ -303,9 +303,8 @@ class VideoCutterSubtitleTest {
         VideoProps props = new VideoProps("ffprobe", "ffmpeg", 15, 60, 0.0, 0.0);
         VideoCutter cutter = new VideoCutter(props);
         boolean ready = isBinaryAvailable("ffmpeg")
-                && isBinaryAvailable("ffprobe")
                 && cutter.isSubtitlesFilterAvailable();
-        Assumptions.assumeTrue(ready, "Bỏ qua smoke test FFmpeg thật: thiếu ffmpeg/ffprobe hoặc libass");
+        Assumptions.assumeTrue(ready, "Bỏ qua smoke test FFmpeg thật: thiếu ffmpeg hoặc libass");
 
         Path source = tempDir.resolve("source_combo.mp4");
         Process p = new ProcessBuilder(
@@ -332,7 +331,9 @@ class VideoCutterSubtitleTest {
         CutResult wmSubRes = cutter.cutWithWatermark(source.toFile(), outWmSub, 0.0, 2.0, 2.0, srt, SubtitleStyle.BOXED);
         assertTrue(wmSubRes.success(), "cutWithWatermark + subtitle thất bại: " + wmSubRes.errorMessage());
         assertTrue(outWmSub.isFile() && outWmSub.length() > 1000L, "File đầu ra watermark+subtitle rỗng");
-        assertTrue(cutter.probeDuration(outWmSub) > 1.0, "Video đầu ra watermark+subtitle có thời lượng bất thường");
+        if (isBinaryAvailable("ffprobe")) {
+            assertTrue(cutter.probeDuration(outWmSub) > 1.0, "Video đầu ra watermark+subtitle có thời lượng bất thường");
+        }
 
         // 2. Chỉ phụ đề ghi cứng (PRO) vẫn chạy qua -filter_complex (không dùng -vf)
         File outSubOnly = tempDir.resolve("out_sub_only.mp4").toFile();
@@ -838,8 +839,8 @@ class VideoCutterSubtitleTest {
 
         AccessService mockAccess = mock(AccessService.class);
         AuthPrincipal owner = new AuthPrincipal(500L, "owner", "USER", false, "FREE");
-        when(mockAccess.effectivePermissions(owner, vidA)).thenReturn(java.util.Set.of(Permission.VIEW));
-        when(mockAccess.effectivePermissions(owner, vidB)).thenReturn(java.util.Set.of(Permission.VIEW));
+        when(mockAccess.effectivePermissions(owner, vidA)).thenReturn(java.util.Set.of(Permission.VIEW, Permission.EDIT));
+        when(mockAccess.effectivePermissions(owner, vidB)).thenReturn(java.util.Set.of(Permission.VIEW, Permission.EDIT));
 
         SubtitleService mockSub = mock(SubtitleService.class);
         when(mockSub.loadTranscriptFromDisk(hashA, "vidA.mp4")).thenReturn(new TranscriptDTO(
@@ -987,6 +988,247 @@ class VideoCutterSubtitleTest {
         TranscriptDTO compact = VideoController.stripWordsForCompactTranscript(trCaptor.getValue());
         assertNull(compact.sentences().get(0).words(), "Bản lưu vào transcripts/ phải lược bỏ words theo F23 §6.4");
         assertEquals("Câu đã chỉnh sửa thủ công.", compact.sentences().get(0).text());
+    }
+
+    @Test
+    void cutAllClips_exportSoftSubtitles_uploadsSiblingSrtToR2AlongWithMp4() throws Exception {
+        // Audit Pass #5 #1: luồng CutJobHandler (cutAllClips -> upsertVideoPart) phải đẩy .srt mềm lên R2 cạnh .mp4
+        Path source = Files.writeString(tempDir.resolve("worker_r2_sub.mp4"), "fake-video", StandardCharsets.UTF_8);
+
+        VideoCutter mockCutter = mock(VideoCutter.class);
+        when(mockCutter.isSubtitlesFilterAvailable()).thenReturn(true);
+        when(mockCutter.calculatePaddedRange(anyDouble(), anyDouble(), anyDouble()))
+                .thenReturn(new double[]{0.0, 5.0});
+        when(mockCutter.cut(any(File.class), any(File.class), anyDouble(), anyDouble(), anyDouble()))
+                .thenAnswer(inv -> {
+                    File outMp4 = inv.getArgument(1);
+                    Files.createDirectories(outMp4.getParentFile().toPath());
+                    Files.writeString(outMp4.toPath(), "worker-mp4", StandardCharsets.UTF_8);
+                    return CutResult.success(source.toString(), outMp4.getAbsolutePath(), 0.0, 5.0, 15L, 10L);
+                });
+
+        com.autocut.service.CloudflareR2Service mockR2 = mock(com.autocut.service.CloudflareR2Service.class);
+        when(mockR2.uploadFile(any(Path.class), anyString())).thenAnswer(inv -> "https://r2.example/" + inv.getArgument(1));
+
+        com.autocut.entity.SectionEntity section = new com.autocut.entity.SectionEntity();
+        section.setSectionNo(1);
+        com.autocut.entity.TopicEntity topic = new com.autocut.entity.TopicEntity();
+        topic.setId(700L);
+        topic.setTopicNo(1);
+        topic.setSection(section);
+
+        com.autocut.repository.TopicRepository mockTopicRepo = mock(com.autocut.repository.TopicRepository.class);
+        when(mockTopicRepo.findBySectionVideoIdOrderByPositionAsc(91L)).thenReturn(List.of(topic));
+        com.autocut.repository.VideoPartRepository mockPartRepo = mock(com.autocut.repository.VideoPartRepository.class);
+        when(mockPartRepo.findByTopicIdOrderByPartNoAsc(700L)).thenReturn(List.of());
+
+        SubtitleService mockSub = mock(SubtitleService.class);
+        SubtitleService realSub = new SubtitleService(null, null, null, null, null, new VideoProps(), new ObjectMapper());
+        TranscriptDTO tr = new TranscriptDTO("worker_r2_sub.mp4", 15.0, List.of(
+                new Sentence("S0001", 0.5, 3.5, "Phụ đề đẩy lên R2 từ worker.")
+        ));
+        when(mockSub.loadTranscriptForVideoId(91L)).thenReturn(tr);
+        when(mockSub.buildVideoCues(anyList())).thenAnswer(inv -> realSub.buildVideoCues(inv.getArgument(0)));
+        when(mockSub.clipVideoCues(any(), anyDouble(), anyDouble(), anyDouble()))
+                .thenAnswer(inv -> realSub.clipVideoCues(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2), inv.getArgument(3)));
+
+        BatchVideoCutService svc = new BatchVideoCutService(
+                mockCutter, mockR2, null, new ObjectMapper(), mockTopicRepo, mockPartRepo);
+        svc.setSubtitleService(mockSub);
+
+        String uniqueLesson = "f23_worker_r2_" + System.nanoTime();
+        Segment seg = new Segment("seg1", 1, "Lý thuyết", 1, "Chủ đề 1", "chu-de-1", "S0001", "S0001", 0.5, 5.0, List.of());
+        CutRequestDTO req = new CutRequestDTO(
+                "u_f23_worker_r2", uniqueLesson, source.toString(), 15.0, List.of(seg),
+                91L, false, "default", true
+        );
+
+        BatchVideoCutService.CutOutcome outcome = svc.cutAllClips(req, source.toFile(), 91L, () -> false, null, false);
+        try {
+            assertFalse(outcome.cancelled());
+            assertEquals(1, outcome.clips().size());
+            Path mp4Path = Path.of(outcome.clips().get(0).localPath());
+            Path srtPath = mp4Path.resolveSibling(mp4Path.getFileName().toString().replace(".mp4", ".srt"));
+            assertTrue(Files.isRegularFile(srtPath));
+
+            verify(mockR2, times(1)).uploadFile(eq(mp4Path), eq("users/u91/cuts/" + mp4Path.getFileName()));
+            verify(mockR2, times(1)).uploadFile(eq(srtPath), eq("users/u91/cuts/" + srtPath.getFileName()));
+            verify(mockPartRepo, times(1)).save(any());
+
+            // Nếu upload .srt lên R2 bị lỗi mạng thì job và video_parts vẫn phải hoàn tất không gãy
+            reset(mockR2, mockPartRepo);
+            when(mockPartRepo.findByTopicIdOrderByPartNoAsc(700L)).thenReturn(List.of());
+            when(mockR2.uploadFile(eq(mp4Path), anyString())).thenReturn("https://r2.example/mp4");
+            when(mockR2.uploadFile(eq(srtPath), anyString())).thenThrow(new RuntimeException("R2 timeout"));
+
+            BatchVideoCutService.CutOutcome resilient = svc.cutAllClips(req, source.toFile(), 91L, () -> false, null, false);
+            assertEquals(1, resilient.clips().size());
+            verify(mockPartRepo, times(1)).save(any());
+        } finally {
+            Path mp4Path = outcome.clips().isEmpty() ? null : Path.of(outcome.clips().get(0).localPath());
+            if (mp4Path != null) {
+                Path lessonDir = mp4Path.getParent().getParent();
+                Path userDir = lessonDir != null ? lessonDir.getParent() : null;
+                deleteRecursively(lessonDir);
+                if (userDir != null && Files.isDirectory(userDir)) {
+                    try (var s = Files.list(userDir)) {
+                        if (s.findAny().isEmpty()) {
+                            Files.deleteIfExists(userDir);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    void renderSegments_withoutVideoId_blocksViewerFromLoadingDbOrDiskSubtitles_andPicksOwnEditableVideo() throws Exception {
+        // Audit Pass #5 #2: VIEWER trên video chia sẻ bỏ trống videoId không được nạp phụ đề từ DB/đĩa;
+        // đồng thời người dùng có 1 video chỉ VIEW + 1 video có EDIT trùng tên phải chọn đúng video có quyền EDIT.
+        ConfigService mockCfg = mock(ConfigService.class);
+        when(mockCfg.getEnv("STORAGE_OUTPUT_DIR", "output")).thenReturn(tempDir.toString());
+
+        VideoCutter mockCutter = mock(VideoCutter.class);
+        when(mockCutter.isSubtitlesFilterAvailable()).thenReturn(true);
+        when(mockCutter.getOrProbeDuration(anyString())).thenReturn(10.0);
+        when(mockCutter.calculatePaddedRange(anyDouble(), anyDouble(), anyDouble()))
+                .thenReturn(new double[]{0.0, 5.0});
+        when(mockCutter.cut(anyString(), anyString(), anyDouble(), anyDouble()))
+                .thenAnswer(inv -> {
+                    Path out = Path.of((String) inv.getArgument(1));
+                    Files.createDirectories(out.getParent());
+                    Files.writeString(out, "mp4", StandardCharsets.UTF_8);
+                    return CutResult.success(inv.getArgument(0), out.toString(), 0.0, 5.0, 10L, 3L);
+                });
+
+        com.autocut.entity.VideoEntity sharedReadOnly = new com.autocut.entity.VideoEntity();
+        sharedReadOnly.setId(77L);
+        sharedReadOnly.setFileName("shared.mp4");
+        sharedReadOnly.setOwnerId(1L);
+
+        com.autocut.entity.VideoEntity ownEditable = new com.autocut.entity.VideoEntity();
+        ownEditable.setId(88L);
+        ownEditable.setFileName("shared.mp4");
+        ownEditable.setOwnerId(202L);
+
+        com.autocut.repository.VideoRepository mockRepo = mock(com.autocut.repository.VideoRepository.class);
+        when(mockRepo.findAllByFileName("shared.mp4")).thenReturn(List.of(sharedReadOnly, ownEditable));
+
+        AuthPrincipal viewerOnly = new AuthPrincipal(201L, "viewer@test.local", "USER", false, "FREE");
+        AuthPrincipal ownerWithCollision = new AuthPrincipal(202L, "owner@test.local", "USER", false, "FREE");
+
+        AccessService mockAccess = mock(AccessService.class);
+        when(mockAccess.effectivePermissions(viewerOnly, sharedReadOnly)).thenReturn(java.util.Set.of(Permission.VIEW));
+        when(mockAccess.effectivePermissions(viewerOnly, ownEditable)).thenReturn(java.util.Set.of());
+        when(mockAccess.effectivePermissions(ownerWithCollision, sharedReadOnly)).thenReturn(java.util.Set.of(Permission.VIEW));
+        when(mockAccess.effectivePermissions(ownerWithCollision, ownEditable)).thenReturn(java.util.Set.of(Permission.VIEW, Permission.EDIT));
+
+        SubtitleService mockSub = mock(SubtitleService.class);
+        when(mockSub.loadTranscriptForVideoId(77L)).thenReturn(new TranscriptDTO(
+                "shared.mp4", 10.0, List.of(new Sentence("S0001", 0.5, 2.5, "Nội dung bí mật của chủ video 77."))
+        ));
+        when(mockSub.loadTranscriptForVideoId(88L)).thenReturn(new TranscriptDTO(
+                "shared.mp4", 10.0, List.of(new Sentence("S0001", 0.5, 2.5, "Phụ đề riêng của video 88."))
+        ));
+        when(mockSub.loadTranscriptFromDisk(any(), eq("shared.mp4"))).thenReturn(new TranscriptDTO(
+                "shared.mp4", 10.0, List.of(new Sentence("S0001", 0.5, 2.5, "Bản trên đĩa."))
+        ));
+
+        VideoController controller = new VideoController(
+                mock(CacheService.class), mockCfg, null, mockRepo, mockCutter
+        );
+        controller.setAccessService(mockAccess);
+        controller.setSubtitleService(mockSub);
+
+        Map<String, Object> payload = Map.of(
+                "lesson", "ViewerCheck",
+                "video", "shared.mp4",
+                "videoUrl", "https://cdn.example.com/shared.mp4",
+                "exportSoftSubtitles", true,
+                "segments", List.of(Map.of("slug", "seg_01", "start", 0.0, "end", 5.0))
+        );
+
+        var viewerResp = controller.renderSegments(viewerOnly, payload, false);
+        assertEquals(HttpStatus.OK, viewerResp.getStatusCode());
+        Path viewerSrt = tempDir.resolve("users").resolve("201").resolve("ViewerCheck").resolve("seg_01.srt");
+        assertFalse(Files.exists(viewerSrt), "VIEWER bỏ trống videoId không được xuất phụ đề từ DB/đĩa của người khác");
+        verify(mockSub, never()).loadTranscriptForVideoId(77L);
+        verify(mockSub, never()).loadTranscriptFromDisk(any(), eq("shared.mp4"));
+
+        var ownerResp = controller.renderSegments(ownerWithCollision, payload, false);
+        assertEquals(HttpStatus.OK, ownerResp.getStatusCode());
+        Path ownerSrt = tempDir.resolve("users").resolve("202").resolve("ViewerCheck").resolve("seg_01.srt");
+        assertTrue(Files.isRegularFile(ownerSrt), "Chủ video 88 có quyền EDIT phải xuất được phụ đề của chính mình");
+        assertTrue(Files.readString(ownerSrt, StandardCharsets.UTF_8).contains("video 88"));
+        verify(mockSub, times(1)).loadTranscriptForVideoId(88L);
+    }
+
+    @Test
+    void batchCut_whenTotalDurationZero_probesVideoDurationForSubtitleClamping() throws Exception {
+        // Audit Pass #5 #3: khi totalDuration <= 0, cả cutAllClips và executeJob phải dò thời lượng thật
+        // để kẹp biên paddedEnd khớp 100% với VideoCutter.executeFfmpegCut.
+        Path source = Files.writeString(tempDir.resolve("zero_dur_src.mp4"), "fake-video", StandardCharsets.UTF_8);
+
+        VideoCutter mockCutter = mock(VideoCutter.class);
+        when(mockCutter.isSubtitlesFilterAvailable()).thenReturn(true);
+        when(mockCutter.getOrProbeDuration(any(File.class))).thenReturn(10.0);
+        when(mockCutter.calculatePaddedRange(anyDouble(), anyDouble(), anyDouble()))
+                .thenAnswer(inv -> {
+                    double s = inv.getArgument(0);
+                    double e = inv.getArgument(1);
+                    double dur = inv.getArgument(2);
+                    double ps = Math.max(0.0, s - 0.3);
+                    double pe = dur > 0 ? Math.min(dur, e + 0.5) : e + 0.5;
+                    return new double[]{ps, pe};
+                });
+        when(mockCutter.cut(any(File.class), any(File.class), anyDouble(), anyDouble(), anyDouble()))
+                .thenAnswer(inv -> {
+                    File outMp4 = inv.getArgument(1);
+                    Files.createDirectories(outMp4.getParentFile().toPath());
+                    Files.writeString(outMp4.toPath(), "mp4", StandardCharsets.UTF_8);
+                    return CutResult.success(source.toString(), outMp4.getAbsolutePath(), 7.7, 10.0, 10L, 3L);
+                });
+
+        SubtitleService mockSub = mock(SubtitleService.class);
+        SubtitleService realSub = new SubtitleService(null, null, null, null, null, new VideoProps(), new ObjectMapper());
+        TranscriptDTO tr = new TranscriptDTO("zero_dur_src.mp4", 10.0, List.of(
+                new Sentence("S0001", 8.0, 9.8, "Câu gần cuối video.")
+        ));
+        when(mockSub.loadTranscriptForVideoId(95L)).thenReturn(tr);
+        when(mockSub.buildVideoCues(anyList())).thenAnswer(inv -> realSub.buildVideoCues(inv.getArgument(0)));
+        when(mockSub.clipVideoCues(any(), anyDouble(), anyDouble(), anyDouble()))
+                .thenAnswer(inv -> realSub.clipVideoCues(inv.getArgument(0), inv.getArgument(1), inv.getArgument(2), inv.getArgument(3)));
+
+        BatchVideoCutService svc = new BatchVideoCutService(mockCutter, null, null, new ObjectMapper());
+        svc.setSubtitleService(mockSub);
+
+        String uniqueLesson = "f23_zero_dur_" + System.nanoTime();
+        Segment seg = new Segment("seg1", 1, "Lý thuyết", 1, "Cuối bài", "cuoi-bai", "S0001", "S0001", 8.0, 10.0, List.of());
+        CutRequestDTO req = new CutRequestDTO(
+                "u_f23_zero_dur", uniqueLesson, source.toString(), 0.0, List.of(seg),
+                95L, false, "default", true
+        );
+
+        BatchVideoCutService.CutOutcome outcome = svc.cutAllClips(req, source.toFile(), 95L, () -> false, null, false);
+        try {
+            assertEquals(1, outcome.clips().size());
+            verify(mockCutter, atLeastOnce()).getOrProbeDuration(eq(source.toFile()));
+            verify(mockCutter, times(1)).calculatePaddedRange(eq(8.0), eq(10.0), eq(10.0));
+        } finally {
+            Path mp4Path = outcome.clips().isEmpty() ? null : Path.of(outcome.clips().get(0).localPath());
+            if (mp4Path != null) {
+                Path lessonDir = mp4Path.getParent().getParent();
+                Path userDir = lessonDir != null ? lessonDir.getParent() : null;
+                deleteRecursively(lessonDir);
+                if (userDir != null && Files.isDirectory(userDir)) {
+                    try (var s = Files.list(userDir)) {
+                        if (s.findAny().isEmpty()) {
+                            Files.deleteIfExists(userDir);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private static void deleteRecursively(Path dir) throws Exception {

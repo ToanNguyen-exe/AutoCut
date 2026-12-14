@@ -2204,13 +2204,13 @@ public class VideoController {
             List<VideoEntity> byHash = videoRepository.findAllBySha256Hash(videoHash);
             if (!byHash.isEmpty()) {
                 return byHash.stream()
-                        .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.VIEW))
+                        .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.EDIT))
                         .findFirst();
             }
         }
         if (videoName != null && !videoName.isBlank()) {
             return videoRepository.findAllByFileName(videoName).stream()
-                    .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.VIEW))
+                    .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.EDIT))
                     .findFirst();
         }
         return Optional.empty();

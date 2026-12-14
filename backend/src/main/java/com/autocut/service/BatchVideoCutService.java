@@ -326,6 +326,9 @@ public class BatchVideoCutService {
             }
 
             int total = state.segments.size();
+            double effectiveDuration = state.totalDuration > 0
+                    ? state.totalDuration
+                    : videoCutter.getOrProbeDuration(sourceFile);
             List<Sentence> subtitleSentences = (state.burnSubtitles || state.exportSoftSubtitles)
                     ? resolveSubtitleSentences(state.videoId, state.videoName)
                     : List.of();
@@ -353,7 +356,7 @@ public class BatchVideoCutService {
                 try {
                     Path burnSrtPath = null;
                     if (prebuiltCues != null && !prebuiltCues.cues().isEmpty()) {
-                        double[] range = videoCutter.calculatePaddedRange(seg.start(), seg.end(), state.totalDuration);
+                        double[] range = videoCutter.calculatePaddedRange(seg.start(), seg.end(), effectiveDuration);
                         SubtitleService.ClipSubtitleResult clipSub = subtitleService.clipVideoCues(
                                 prebuiltCues, range[0], range[1], 0.0);
                         totalFastCues += clipSub.fastCueCount();
@@ -376,13 +379,13 @@ public class BatchVideoCutService {
                     if (burnSrtPath != null) {
                         cutRes = state.watermark
                                 ? videoCutter.cutWithWatermark(sourceFile, clipOutputFile, seg.start(), seg.end(),
-                                        state.totalDuration, burnSrtPath, state.subtitleStyle)
+                                        effectiveDuration, burnSrtPath, state.subtitleStyle)
                                 : videoCutter.cut(sourceFile, clipOutputFile, seg.start(), seg.end(),
-                                        state.totalDuration, burnSrtPath, state.subtitleStyle);
+                                        effectiveDuration, burnSrtPath, state.subtitleStyle);
                     } else {
                         cutRes = state.watermark
-                                ? videoCutter.cutWithWatermark(sourceFile, clipOutputFile, seg.start(), seg.end(), state.totalDuration)
-                                : videoCutter.cut(sourceFile, clipOutputFile, seg.start(), seg.end(), state.totalDuration);
+                                ? videoCutter.cutWithWatermark(sourceFile, clipOutputFile, seg.start(), seg.end(), effectiveDuration)
+                                : videoCutter.cut(sourceFile, clipOutputFile, seg.start(), seg.end(), effectiveDuration);
                     }
                 } finally {
                     if (tempBurnSrt != null) {
@@ -599,6 +602,9 @@ public class BatchVideoCutService {
                     "FFmpeg trên máy chủ không hỗ trợ libass (bộ lọc subtitles) nên không thể ghi cứng phụ đề. Bạn vẫn có thể xuất phụ đề mềm (.srt).");
         }
         Long effectiveVideoId = videoId != null ? videoId : request.videoId();
+        final double effectiveDuration = request.totalDuration() > 0
+                ? request.totalDuration()
+                : videoCutter.getOrProbeDuration(sourceFile);
         List<Sentence> subtitleSentences = (wantBurn || wantSoft)
                 ? resolveSubtitleSentences(effectiveVideoId, request.videoName())
                 : List.of();
@@ -619,23 +625,25 @@ public class BatchVideoCutService {
                     return;
                 }
                 Path tempBurnSrt = null;
+                Path softSrtPath = null;
                 try {
                     Path outputPath = clipOutputPath(request, idx + 1, seg);
                     Files.createDirectories(outputPath.getParent());
 
                     Path burnSrtPath = null;
                     if (prebuiltCues != null && !prebuiltCues.cues().isEmpty()) {
-                        double[] range = videoCutter.calculatePaddedRange(seg.start(), seg.end(), request.totalDuration());
+                        double[] range = videoCutter.calculatePaddedRange(seg.start(), seg.end(), effectiveDuration);
                         SubtitleService.ClipSubtitleResult clipSub = subtitleService.clipVideoCues(
                                 prebuiltCues, range[0], range[1], 0.0);
                         totalFastCues.addAndGet(clipSub.fastCueCount());
                         if (clipSub.srtContent() != null && !clipSub.srtContent().isBlank()) {
                             String srtFileName = SubtitleService.replaceExtensionWithSrt(outputPath.getFileName().toString());
-                            Path softSrtPath = outputPath.resolveSibling(srtFileName);
+                            Path candidateSoftSrt = outputPath.resolveSibling(srtFileName);
                             if (wantSoft) {
-                                Files.writeString(softSrtPath, clipSub.srtContent(), StandardCharsets.UTF_8);
+                                Files.writeString(candidateSoftSrt, clipSub.srtContent(), StandardCharsets.UTF_8);
+                                softSrtPath = candidateSoftSrt;
                                 if (wantBurn) {
-                                    burnSrtPath = softSrtPath;
+                                    burnSrtPath = candidateSoftSrt;
                                 }
                             } else if (wantBurn) {
                                 tempBurnSrt = outputPath.resolveSibling(".burn_" + srtFileName);
@@ -649,13 +657,13 @@ public class BatchVideoCutService {
                     if (burnSrtPath != null) {
                         cutRes = watermark
                                 ? videoCutter.cutWithWatermark(sourceFile, outputPath.toFile(), seg.start(), seg.end(),
-                                        request.totalDuration(), burnSrtPath, subtitleStyle)
+                                        effectiveDuration, burnSrtPath, subtitleStyle)
                                 : videoCutter.cut(sourceFile, outputPath.toFile(), seg.start(), seg.end(),
-                                        request.totalDuration(), burnSrtPath, subtitleStyle);
+                                        effectiveDuration, burnSrtPath, subtitleStyle);
                     } else {
                         cutRes = watermark
-                                ? cutOneClip(sourceFile, outputPath, seg, request.totalDuration(), true)
-                                : cutOneClip(sourceFile, outputPath, seg, request.totalDuration());
+                                ? cutOneClip(sourceFile, outputPath, seg, effectiveDuration, true)
+                                : cutOneClip(sourceFile, outputPath, seg, effectiveDuration);
                     }
                     if (!cutRes.success()) {
                         // Lỗi tạm thời (đĩa đầy, ffmpeg bận) — JobWorker sẽ thử lại.
@@ -682,7 +690,7 @@ public class BatchVideoCutService {
                     // Ghi video_parts ngay; lỗi DB không được làm hỏng job vì clip
                     // đã nằm trên đĩa rồi.
                     try {
-                        upsertVideoPart(videoId, idx + 1, seg, outputPath, fileSize);
+                        upsertVideoPart(videoId, idx + 1, seg, outputPath, fileSize, softSrtPath);
                     } catch (Exception ex) {
                         log.warn("[BatchVideoCutService] Job {}: không ghi được video_parts cho clip {}: {}",
                                 request.lesson(), idx + 1, ex.getMessage());
@@ -829,6 +837,10 @@ public class BatchVideoCutService {
      * qua, vì {@code video_parts.topic_id} là NOT NULL và không suy ra được.
      */
     public void upsertVideoPart(Long videoId, int partNo, Segment seg, Path outputPath, long fileSize) {
+        upsertVideoPart(videoId, partNo, seg, outputPath, fileSize, null);
+    }
+
+    public void upsertVideoPart(Long videoId, int partNo, Segment seg, Path outputPath, long fileSize, Path softSrtPath) {
         if (videoId == null || topicRepository == null || videoPartRepository == null) {
             return;
         }
@@ -864,6 +876,15 @@ public class BatchVideoCutService {
                 // đòi file_size > 0, còn r2_key thật là việc của F11 khi upload xong.
                 log.warn("[BatchVideoCutService] Không đẩy được clip {} lên R2: {}",
                         outputPath.getFileName(), ex.getMessage());
+            }
+            if (softSrtPath != null && Files.isRegularFile(softSrtPath)) {
+                try {
+                    String srtR2Key = "users/" + safeUser + "/cuts/" + softSrtPath.getFileName();
+                    r2Service.uploadFile(softSrtPath, srtR2Key);
+                } catch (Exception ex) {
+                    log.warn("[BatchVideoCutService] Không đẩy được tệp phụ đề {} lên R2: {}",
+                            softSrtPath.getFileName(), ex.getMessage());
+                }
             }
         }
 
