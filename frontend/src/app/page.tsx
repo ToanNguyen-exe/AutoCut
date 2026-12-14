@@ -521,6 +521,15 @@ export default function Home() {
               });
               restoredVideoName = saved.data.video;
               restoredTotalDur = totalDur;
+
+              // Khôi phục highlight người dùng đã ghim (trước đây mất khi tải lại).
+              if (saved.manualHighlights
+                  && typeof saved.manualHighlights === "object"
+                  && !Array.isArray(saved.manualHighlights)) {
+                setManualHighlightOverrides(
+                  saved.manualHighlights as Record<string, boolean>
+                );
+              }
               if (saved.transcript) {
                 setTranscript(normalizeTranscript(saved.transcript, totalDur));
               }
@@ -732,6 +741,9 @@ export default function Home() {
         activeSegmentId,
         currentTime,
         joinedVideos,
+        // Highlight người dùng tự ghim phải sống qua lần tải lại trang. Trước đây
+        // chỉ nằm trong useState nên F5 là mất sạch.
+        manualHighlights: manualHighlightOverrides,
       };
       localStorage.setItem("autocut_active_session", JSON.stringify(sessionData));
     } catch (e) {
@@ -748,6 +760,7 @@ export default function Home() {
     activeSegmentId,
     currentTime,
     joinedVideos,
+    manualHighlightOverrides,
   ]);
 
   // Segment modifications with Undo history
