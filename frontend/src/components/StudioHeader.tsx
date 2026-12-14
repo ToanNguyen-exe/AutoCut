@@ -46,8 +46,8 @@ interface StudioHeaderProps {
   onRefreshFromBackend?: () => void;
   onExport?: () => void;
   onSave?: () => void;
-  onRender: () => void;
-  onOpenAddVideo: () => void;
+  onRender?: () => void;
+  onOpenAddVideo?: () => void;
   onAnalyzeAI?: () => void;
   onReAnalyzeAI?: () => void;
   onUserUpdate?: (user: User) => void;
@@ -225,14 +225,16 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           )}
 
           {/* Nút Thêm Video trên Taskbar */}
-          <button
-            onClick={onOpenAddVideo}
-            title="Thêm video từ liên kết URL hoặc tệp máy tính"
-            className="flex items-center gap-1.5 text-xs font-bold px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition hover:scale-102 active:scale-98"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Thêm Video</span>
-          </button>
+          {onOpenAddVideo && (
+            <button
+              onClick={onOpenAddVideo}
+              title="Thêm video từ liên kết URL hoặc tệp máy tính"
+              className="flex items-center gap-1.5 text-xs font-bold px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition hover:scale-102 active:scale-98"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Thêm Video</span>
+            </button>
+          )}
 
           {/* Nút Lưu Dự Án (Ctrl+S) */}
           {onSave && (
@@ -269,27 +271,29 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           )}
 
           {/* Export Button (Render video segments) */}
-          <button
-            onClick={onRender}
-            disabled={isRendering}
-            title={
-              selectedExportCount > 0
-                ? `Chỉ cắt và xuất ${selectedExportCount} đoạn đang tích trên timeline`
-                : "Chọn các đoạn cần cắt & xuất video"
-            }
-            className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            {isRendering ? (
-              <>
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                <span>Rendering...</span>
-              </>
-            ) : (
-              <span>
-                {selectedExportCount > 0 ? `Export (${selectedExportCount} đoạn)` : "Export"}
-              </span>
-            )}
-          </button>
+          {onRender && (
+            <button
+              onClick={onRender}
+              disabled={isRendering}
+              title={
+                selectedExportCount > 0
+                  ? `Chỉ cắt và xuất ${selectedExportCount} đoạn đang tích trên timeline`
+                  : "Chọn các đoạn cần cắt & xuất video"
+              }
+              className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {isRendering ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Rendering...</span>
+                </>
+              ) : (
+                <span>
+                  {selectedExportCount > 0 ? `Export (${selectedExportCount} đoạn)` : "Export"}
+                </span>
+              )}
+            </button>
+          )}
 
           {/* Ô chỉnh cỡ chữ mặc định 14px ngay bên cạnh nút Export */}
           <FontSizePicker />

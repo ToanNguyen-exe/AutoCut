@@ -11,6 +11,7 @@ public interface UserRepository extends JpaRepository<UserEntity, Long> {
     Optional<UserEntity> findByEmailIgnoreCase(String email);
     Optional<UserEntity> findByEmail(String email);
     boolean existsByRoleIgnoreCase(String role);
+    long countByRoleIgnoreCase(String role);
 
     /**
      * Admin gốc — id nhỏ nhất. F02 FR-8 dùng để gán chủ cho video mồ côi.

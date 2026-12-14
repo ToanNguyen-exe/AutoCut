@@ -1,7 +1,13 @@
 import type { User } from "@/types";
 import { BACKEND_ORIGIN, apiFetch } from "./http.ts";
+import {
+  canAccessAdminPanel,
+  type PermissionCatalogItem,
+  type RoleFeatureKey,
+  type RoleVisibilityKey,
+} from "./permissions.ts";
 
-export type SystemRole = "ADMIN" | "INSTRUCTOR" | "EDITOR" | "VIEWER";
+export type SystemRole = "ADMIN" | "INSTRUCTOR" | "EDITOR" | "VIEWER" | string;
 
 export interface AdminRoleOption {
   value: SystemRole;
@@ -75,8 +81,26 @@ export interface SendAiChatParams {
   };
 }
 
-export function isAdminUser(user?: Pick<User, "role"> | null): boolean {
-  return (user?.role || "").trim().toUpperCase() === "ADMIN";
+export interface AdminRoleItem {
+  code: string;
+  name: string;
+  description: string;
+  systemDefault: boolean;
+  visibility: RoleVisibilityKey[];
+  features: RoleFeatureKey[];
+  userCount: number;
+}
+
+export interface SaveAdminRolePayload {
+  code?: string;
+  name: string;
+  description?: string;
+  visibility: RoleVisibilityKey[];
+  features: RoleFeatureKey[];
+}
+
+export function isAdminUser(user?: Pick<User, "role" | "permissions"> | null): boolean {
+  return canAccessAdminPanel(user);
 }
 
 export function formatBytesCompact(bytes?: number): string {
@@ -339,6 +363,127 @@ export async function fetchAvailableAiProviders(): Promise<PublicAiProviderItem[
     return Array.isArray(json.providers) ? json.providers : [];
   } catch {
     return [];
+  }
+}
+
+export async function fetchAdminRoles(): Promise<{
+  ok: boolean;
+  roles: AdminRoleItem[];
+  catalog?: {
+    visibility: PermissionCatalogItem[];
+    features: PermissionCatalogItem[];
+  };
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch(`${BACKEND_ORIGIN}/api/v1/admin/roles`, {
+      method: "GET",
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        roles: [],
+        error: await parseErrorMessage(res, "Không thể tải danh sách vai trò"),
+      };
+    }
+    const json = (await res.json()) as {
+      roles?: AdminRoleItem[];
+      catalog?: {
+        visibility: PermissionCatalogItem[];
+        features: PermissionCatalogItem[];
+      };
+    };
+    return {
+      ok: true,
+      roles: Array.isArray(json.roles) ? json.roles : [],
+      catalog: json.catalog,
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      roles: [],
+      error: err instanceof Error ? err.message : "Lỗi kết nối máy chủ",
+    };
+  }
+}
+
+export async function createAdminRole(payload: SaveAdminRolePayload): Promise<{
+  ok: boolean;
+  role?: AdminRoleItem;
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch(`${BACKEND_ORIGIN}/api/v1/admin/roles`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: await parseErrorMessage(res, "Không thể tạo vai trò mới"),
+      };
+    }
+    const json = (await res.json()) as { role?: AdminRoleItem };
+    return { ok: true, role: json.role };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Lỗi kết nối máy chủ",
+    };
+  }
+}
+
+export async function updateAdminRole(
+  code: string,
+  payload: Omit<SaveAdminRolePayload, "code">
+): Promise<{
+  ok: boolean;
+  role?: AdminRoleItem;
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch(`${BACKEND_ORIGIN}/api/v1/admin/roles/${encodeURIComponent(code)}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: await parseErrorMessage(res, "Không thể cập nhật quyền của vai trò"),
+      };
+    }
+    const json = (await res.json()) as { role?: AdminRoleItem };
+    return { ok: true, role: json.role };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Lỗi kết nối máy chủ",
+    };
+  }
+}
+
+export async function deleteAdminRole(code: string): Promise<{
+  ok: boolean;
+  error?: string;
+}> {
+  try {
+    const res = await apiFetch(`${BACKEND_ORIGIN}/api/v1/admin/roles/${encodeURIComponent(code)}`, {
+      method: "DELETE",
+    });
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: await parseErrorMessage(res, "Không thể xóa vai trò này"),
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : "Lỗi kết nối máy chủ",
+    };
   }
 }
 

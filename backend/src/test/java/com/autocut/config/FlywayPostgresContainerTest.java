@@ -54,15 +54,15 @@ class FlywayPostgresContainerTest {
                 .migrate();
 
         // V1 + auth (F01) + provider_secrets (F07) + jobs (F09) + rbac (F02)
-        // + user_plans (F02b) + uploads (F11) + audit (F08)
-        Assertions.assertEquals(8, result.migrationsExecuted,
-                "Migration phải áp đủ 8 migration trên schema rỗng");
+        // + user_plans (F02b) + uploads (F11) + audit (F08) + custom_roles
+        Assertions.assertEquals(9, result.migrationsExecuted,
+                "Migration phải áp đủ 9 migration trên schema rỗng");
 
         try (Connection conn = connect()) {
             List<String> tables = listTables(conn);
             for (String expected : List.of("videos", "topics", "sections",
                     "video_parts", "transcripts", "users", "refresh_tokens", "auth_tickets",
-                    "provider_secrets", "jobs", "video_access", "plans", "uploads", "audit_logs")) {
+                    "provider_secrets", "jobs", "video_access", "plans", "uploads", "audit_logs", "system_roles")) {
                 Assertions.assertTrue(tables.contains(expected),
                         "Thiếu bảng " + expected + " — danh sách thật: " + tables);
             }

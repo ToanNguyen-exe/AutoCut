@@ -20,7 +20,7 @@ public class UserEntity {
     @Column(name = "full_name", length = 100)
     private String fullName;
 
-    @Column(name = "role", length = 20, nullable = false)
+    @Column(name = "role", length = 50, nullable = false)
     private String role = "INSTRUCTOR";
 
     /**

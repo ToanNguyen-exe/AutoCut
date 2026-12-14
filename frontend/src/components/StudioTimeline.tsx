@@ -43,6 +43,7 @@ import {
   computeWaveformBarState,
   loadAudioTrackVisible,
   saveAudioTrackVisible,
+  sliceSegmentWaveformBars,
 } from "@/lib/audioWaveform";
 
 interface StudioTimelineProps {
@@ -53,6 +54,8 @@ interface StudioTimelineProps {
   isPlaying?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
+  canEditSegments?: boolean;
+  canExportVideo?: boolean;
   transcript?: TranscriptData;
   joinedVideos?: JoinedVideoClip[];
   volume?: number;
@@ -81,6 +84,8 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
   isPlaying,
   canUndo = false,
   canRedo = false,
+  canEditSegments = true,
+  canExportVideo = true,
   transcript,
   joinedVideos = [],
   volume = 100,
@@ -501,9 +506,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Undo */}
           <button
             onClick={onUndo}
-            disabled={!canUndo}
+            disabled={!canUndo || !canEditSegments}
             className={`p-1.5 rounded-lg transition ${
-              canUndo
+              canUndo && canEditSegments
                 ? "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/10"
                 : "text-slate-300 dark:text-slate-600 cursor-not-allowed"
             }`}
@@ -515,9 +520,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Redo */}
           <button
             onClick={onRedo}
-            disabled={!canRedo}
+            disabled={!canRedo || !canEditSegments}
             className={`p-1.5 rounded-lg transition ${
-              canRedo
+              canRedo && canEditSegments
                 ? "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/80 dark:hover:bg-white/10"
                 : "text-slate-300 dark:text-slate-600 cursor-not-allowed"
             }`}
@@ -529,8 +534,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Split / Cắt */}
           <button
             onClick={handleSplitAtPlayhead}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-white/80 dark:hover:bg-white/10 border border-slate-200/80 dark:border-white/10 transition cursor-pointer"
-            title="Tách phân đoạn tại con trỏ đỏ"
+            disabled={!canEditSegments}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold text-slate-700 dark:text-slate-200 hover:text-indigo-600 dark:hover:text-indigo-300 hover:bg-white/80 dark:hover:bg-white/10 border border-slate-200/80 dark:border-white/10 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            title={canEditSegments ? "Tách phân đoạn tại con trỏ đỏ" : "Vai trò chưa được cấp quyền sửa phân đoạn"}
           >
             <Scissors className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
             <span>Cắt</span>
@@ -539,8 +545,9 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
           {/* Delete active segment */}
           <button
             onClick={handleDeleteActive}
-            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer"
-            title="Xóa phân đoạn đang chọn"
+            disabled={!canEditSegments}
+            className="p-1.5 rounded-lg text-slate-500 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed"
+            title={canEditSegments ? "Xóa phân đoạn đang chọn" : "Vai trò chưa được cấp quyền sửa phân đoạn"}
           >
             <Trash2 className="w-4 h-4" />
           </button>
@@ -550,16 +557,18 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
             <button
               type="button"
               onClick={handleMergeCheckedClick}
-              disabled={!canMergeChecked || isMergingSelectedClips}
+              disabled={!canMergeChecked || isMergingSelectedClips || !canEditSegments || !canExportVideo}
               className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-sm font-bold border transition ${
-                canMergeChecked && !isMergingSelectedClips
+                canMergeChecked && !isMergingSelectedClips && canEditSegments && canExportVideo
                   ? mergeValidation.ok
                     ? "bg-indigo-600 hover:bg-indigo-700 text-white border-indigo-600 shadow-xs cursor-pointer"
                     : "bg-amber-50 dark:bg-amber-950/40 hover:bg-amber-100 text-amber-700 dark:text-amber-300 border-amber-300 dark:border-amber-700 shadow-2xs cursor-pointer"
                   : "bg-slate-100 dark:bg-white/5 text-slate-400 dark:text-slate-500 border-slate-200/80 dark:border-white/10 cursor-not-allowed"
               }`}
               title={
-                canMergeChecked
+                !canEditSegments || !canExportVideo
+                  ? "Vai trò chưa được cấp quyền sửa & xuất gộp phân đoạn"
+                  : canMergeChecked
                   ? mergeValidation.ok
                     ? `Gộp ${validCheckedIds.length} phân đoạn đã tích thành 1 đoạn trên track Nội dung`
                     : mergeValidation.reason
@@ -1054,7 +1063,7 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
               })}
           </div>
 
-          {/* Track 2: Âm thanh (Dynamic reactive waveform + smooth show/hide collapse) */}
+          {/* Track 2: Âm thanh (Dynamic reactive waveform synced with segment cuts & deleted gaps) */}
           <div
             aria-hidden={!isAudioTrackVisible}
             className={`relative w-full flex items-center transition-all duration-200 ease-out overflow-hidden ${
@@ -1063,64 +1072,130 @@ export const StudioTimeline: React.FC<StudioTimelineProps> = ({
                 : "h-0 py-0 opacity-0 pointer-events-none"
             }`}
           >
-            <div
-              className={`w-full h-full rounded-2xl border flex items-center justify-between px-3 gap-0.5 overflow-hidden relative transition-colors duration-200 ${
-                isAudioEffectivelyMuted
-                  ? "bg-slate-100/80 dark:bg-slate-900/50 border-slate-200/90 dark:border-white/10"
-                  : playing
-                  ? "bg-[#ecfdf5] dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700/80 shadow-[inset_0_0_12px_rgba(16,185,129,0.12)]"
-                  : "bg-[#ecfdf5] dark:bg-emerald-950/40 border-emerald-200/90 dark:border-emerald-800/60"
-              }`}
-            >
-              {waveformBars.map((height, i) => {
-                const barState = computeWaveformBarState({
-                  barIndex: i,
-                  barCount: waveformBars.length,
-                  baseHeight: height,
-                  currentTime,
-                  totalDuration,
-                  deletedGaps,
-                  isPlaying: playing,
-                  isMuted,
-                  volume,
-                  isVisible: isAudioTrackVisible,
-                });
+            {segments.length === 0 ? (
+              <div className="w-full h-full rounded-2xl border border-dashed border-slate-200/90 dark:border-white/10 bg-slate-100/70 dark:bg-slate-900/40 flex items-center justify-center text-[11px] font-medium text-slate-400 dark:text-slate-500">
+                Chưa có đoạn âm thanh
+              </div>
+            ) : (
+              <div className="relative w-full h-full">
+                {/* Khoảng âm thanh đã bị cắt bỏ / xóa */}
+                {deletedGaps.map((gap) => {
+                  const safeDur = totalDuration > 0 ? totalDuration : 1;
+                  const leftPct = Math.max(0, Math.min(100, (gap.start / safeDur) * 100));
+                  const widthPct = Math.max(
+                    0,
+                    Math.min(100 - leftPct, ((gap.end - gap.start) / safeDur) * 100)
+                  );
+                  if (widthPct <= 0) return null;
 
-                const barStyle: React.CSSProperties & Record<string, string | number> = {
-                  height: `${height}%`,
-                  "--wave-scale": barState.scale,
-                  "--wave-duration": `${barState.animationDurationMs}ms`,
-                  "--wave-delay": `${barState.animationDelayMs}ms`,
-                };
+                  return (
+                    <button
+                      key={`audio-gap-${gap.start}-${gap.end}`}
+                      type="button"
+                      onClick={() => onSeek(gap.end)}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      title={`Đoạn âm thanh đã xóa (${gap.start.toFixed(1)}s - ${gap.end.toFixed(1)}s)`}
+                      className="absolute inset-y-0 px-0.5 group/audiogap focus:outline-none"
+                    >
+                      <div className="w-full h-full rounded-xl border border-dashed border-rose-300/80 dark:border-rose-500/40 bg-rose-50/40 dark:bg-rose-950/20 flex items-center justify-center overflow-hidden transition-colors group-hover/audiogap:bg-rose-100/60 dark:group-hover/audiogap:bg-rose-950/35">
+                        <span className="h-0.5 w-full mx-1.5 border-t border-dashed border-rose-300/90 dark:border-rose-500/50" />
+                      </div>
+                    </button>
+                  );
+                })}
 
-                const barColorClass = barState.isInDeletedGap
-                  ? "bg-slate-300 dark:bg-slate-700 opacity-20"
-                  : isAudioEffectivelyMuted
-                  ? "bg-slate-400/75 dark:bg-slate-600/75"
-                  : barState.isNearPlayhead
-                  ? "bg-emerald-400 dark:bg-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.55)]"
-                  : barState.isPlayed
-                  ? "bg-[#10b981] dark:bg-emerald-400"
-                  : "bg-emerald-400/60 dark:bg-emerald-600/65";
+                {/* Từng đoạn sóng âm cắt đồng bộ 1-1 với Segment ở Track 1 */}
+                {segments.map((seg, idx) => {
+                  const safeDur = totalDuration > 0 ? totalDuration : 1;
+                  const leftPct = Math.max(0, Math.min(100, (seg.start / safeDur) * 100));
+                  const widthPct = Math.max(
+                    0.8,
+                    Math.min(100 - leftPct, ((seg.end - seg.start) / safeDur) * 100)
+                  );
+                  const isActive = activeSegmentId === seg.id;
+                  const segBars = sliceSegmentWaveformBars({
+                    sourceBars: waveformBars,
+                    segStart: seg.start,
+                    segEnd: seg.end,
+                    totalDuration: safeDur,
+                    targetTotalBars: waveformBars.length,
+                  });
 
-                return (
-                  <div
-                    key={i}
-                    style={barStyle}
-                    className={`w-1 rounded-full shrink-0 autocut-wave-bar transition-[transform,background-color,opacity] duration-200 ease-out ${
-                      barState.isAnimating ? "autocut-wave-bar-active" : ""
-                    } ${barColorClass}`}
-                  />
-                );
-              })}
+                  return (
+                    <button
+                      key={`audio-seg-${seg.id}`}
+                      type="button"
+                      onClick={() => onSelectSegment(seg.id)}
+                      style={{ left: `${leftPct}%`, width: `${widthPct}%` }}
+                      title={`Âm thanh đoạn ${idx + 1} (${seg.start.toFixed(1)}s - ${seg.end.toFixed(1)}s)`}
+                      className="absolute inset-y-0 px-0.5 text-left focus:outline-none group/audioseg"
+                    >
+                      <div
+                        className={`w-full h-full rounded-xl border flex items-center justify-between px-1.5 gap-0.5 overflow-hidden relative transition-colors duration-200 ${
+                          isAudioEffectivelyMuted
+                            ? "bg-slate-100/80 dark:bg-slate-900/50 border-slate-200/90 dark:border-white/10"
+                            : isActive
+                            ? "bg-[#d1fae5] dark:bg-emerald-950/75 border-emerald-500 dark:border-emerald-400 ring-1 ring-emerald-400/50 shadow-[inset_0_0_12px_rgba(16,185,129,0.18)]"
+                            : playing
+                            ? "bg-[#ecfdf5] dark:bg-emerald-950/50 border-emerald-300 dark:border-emerald-700/80 shadow-[inset_0_0_12px_rgba(16,185,129,0.12)] group-hover/audioseg:border-emerald-400"
+                            : "bg-[#ecfdf5] dark:bg-emerald-950/40 border-emerald-200/90 dark:border-emerald-800/60 group-hover/audioseg:border-emerald-300 dark:group-hover/audioseg:border-emerald-600"
+                        }`}
+                      >
+                        {segBars.map((bar) => {
+                          const barState = computeWaveformBarState({
+                            barIndex: bar.globalBarIndex,
+                            barCount: waveformBars.length,
+                            baseHeight: bar.height,
+                            currentTime,
+                            totalDuration: safeDur,
+                            deletedGaps,
+                            isPlaying: playing,
+                            isMuted,
+                            volume,
+                            isVisible: isAudioTrackVisible,
+                          });
 
-              {isAudioEffectivelyMuted && (
-                <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 px-2 py-0.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-white/10 text-[10px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1 shadow-2xs">
-                  <VolumeX className="w-3 h-3 text-rose-500" />
-                  <span>Đã tắt tiếng</span>
-                </div>
-              )}
-            </div>
+                          const barStyle: React.CSSProperties &
+                            Record<string, string | number> = {
+                            height: `${bar.height}%`,
+                            "--wave-scale": barState.scale,
+                            "--wave-duration": `${barState.animationDurationMs}ms`,
+                            "--wave-delay": `${barState.animationDelayMs}ms`,
+                          };
+
+                          const barColorClass = barState.isInDeletedGap
+                            ? "bg-slate-300 dark:bg-slate-700 opacity-20"
+                            : isAudioEffectivelyMuted
+                            ? "bg-slate-400/75 dark:bg-slate-600/75"
+                            : barState.isNearPlayhead
+                            ? "bg-emerald-500 dark:bg-emerald-300 shadow-[0_0_8px_rgba(16,185,129,0.55)]"
+                            : barState.isPlayed
+                            ? "bg-[#10b981] dark:bg-emerald-400"
+                            : "bg-emerald-400/65 dark:bg-emerald-600/65";
+
+                          return (
+                            <div
+                              key={bar.barIndex}
+                              style={barStyle}
+                              className={`flex-1 max-w-1 min-w-[1.5px] rounded-full autocut-wave-bar transition-[transform,background-color,opacity] duration-200 ease-out ${
+                                barState.isAnimating ? "autocut-wave-bar-active" : ""
+                              } ${barColorClass}`}
+                            />
+                          );
+                        })}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {isAudioEffectivelyMuted && segments.length > 0 && (
+              <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 z-10 px-2 py-0.5 rounded-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-white/10 text-[10px] font-semibold text-slate-600 dark:text-slate-300 flex items-center gap-1 shadow-2xs">
+                <VolumeX className="w-3 h-3 text-rose-500" />
+                <span>Đã tắt tiếng</span>
+              </div>
+            )}
           </div>
 
           {/* RED PLAYHEAD LINE & TOP CIRCLE KNOB RUNNING THROUGH BOTH TRACKS */}

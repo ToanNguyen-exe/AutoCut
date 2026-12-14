@@ -64,12 +64,19 @@ export interface SegmentsData {
   segments: Segment[];
 }
 
+export interface RolePermissions {
+  visibility: string[];
+  features: string[];
+}
+
 export interface User {
   id: string;
   username: string;
   name: string;
   fullName?: string;
   role: string;
+  roleName?: string;
+  permissions?: RolePermissions;
   email: string;
   avatar: string;
   avatarColor: string;

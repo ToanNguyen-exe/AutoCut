@@ -321,7 +321,8 @@ export async function resolveProtectedDownloadClipUrl(
   const clean = normalizeClipPath(filePath, lesson);
   if (!clean) return "";
   const ticket = await requestAuthTicket("DOWNLOAD", clean);
-  return getDownloadClipUrl(filePath, lesson, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadClipUrl(filePath, lesson, ticket);
 }
 
 /**
@@ -359,7 +360,8 @@ export async function resolveProtectedPreviewClipUrl(
   const clean = normalizeClipPath(filePath, lesson);
   if (!clean) return "";
   const ticket = await requestAuthTicket("DOWNLOAD", clean);
-  return getPreviewClipUrl(filePath, lesson, ticket || undefined);
+  if (!ticket) return "";
+  return getPreviewClipUrl(filePath, lesson, ticket);
 }
 
 export async function resolveProtectedDownloadZipUrl(
@@ -368,7 +370,8 @@ export async function resolveProtectedDownloadZipUrl(
 ): Promise<string> {
   const cleanLesson = (lesson || "clips").trim();
   const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
-  return getDownloadZipUrl(cleanLesson, user, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadZipUrl(cleanLesson, user, ticket);
 }
 
 export function getDownloadSelectedZipUrl(
@@ -394,7 +397,8 @@ export async function resolveProtectedDownloadSelectedZipUrl(
 ): Promise<string> {
   const cleanLesson = (lesson || "clips").trim();
   const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
-  return getDownloadSelectedZipUrl(cleanLesson, paths, user, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadSelectedZipUrl(cleanLesson, paths, user, ticket);
 }
 
 export async function resolveProtectedStreamUrl(
