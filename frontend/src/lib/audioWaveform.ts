@@ -178,3 +178,70 @@ export function computeWaveformBarState({
     animationDelayMs,
   };
 }
+
+export interface SliceSegmentWaveformBarsOptions {
+  sourceBars: number[];
+  segStart: number;
+  segEnd: number;
+  totalDuration: number;
+  targetTotalBars?: number;
+}
+
+export interface SlicedWaveformBar {
+  barIndex: number;
+  globalBarIndex: number;
+  height: number;
+  timeSec: number;
+}
+
+/**
+ * Cắt mảng sóng âm gốc theo biên thời gian [segStart, segEnd] của từng segment
+ * để Track 2 tách đoạn và giữ đúng tỷ lệ biên độ âm thanh khi cắt/xóa.
+ */
+export function sliceSegmentWaveformBars({
+  sourceBars,
+  segStart,
+  segEnd,
+  totalDuration,
+  targetTotalBars,
+}: SliceSegmentWaveformBarsOptions): SlicedWaveformBar[] {
+  const safeTotalDur =
+    Number.isFinite(totalDuration) && totalDuration > 0 ? totalDuration : 1;
+  const start = Math.max(0, Math.min(segStart, safeTotalDur));
+  const end = Math.max(start, Math.min(segEnd, safeTotalDur));
+  const segDur = end - start;
+
+  const countTotal = Math.max(
+    1,
+    targetTotalBars ?? (sourceBars.length > 0 ? sourceBars.length : 96)
+  );
+  const proportionalCount = Math.round((segDur / safeTotalDur) * countTotal);
+  const segBarCount = Math.max(2, Math.min(countTotal, proportionalCount));
+
+  const bars: SlicedWaveformBar[] = [];
+  for (let k = 0; k < segBarCount; k += 1) {
+    const ratio = (k + 0.5) / segBarCount;
+    const timeSec = start + ratio * segDur;
+    const norm = Math.min(1, Math.max(0, timeSec / safeTotalDur));
+
+    const sourceIdx =
+      sourceBars.length > 0
+        ? Math.min(sourceBars.length - 1, Math.max(0, Math.floor(norm * sourceBars.length)))
+        : 0;
+    const height = sourceBars.length > 0 ? sourceBars[sourceIdx] : 40;
+    const globalBarIndex = Math.min(
+      countTotal - 1,
+      Math.max(0, Math.floor(norm * countTotal))
+    );
+
+    bars.push({
+      barIndex: k,
+      globalBarIndex,
+      height,
+      timeSec,
+    });
+  }
+
+  return bars;
+}
+
