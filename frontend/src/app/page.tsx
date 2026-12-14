@@ -883,7 +883,7 @@ export default function Home() {
         showToast(
           "error",
           res.error ||
-            `Phiên bản dự án đã cũ. Đã đồng bộ lại bản mới nhất${latestVer !== undefined ? ` (v${latestVer})` : ""} từ máy chủ.`
+          `Phiên bản dự án đã cũ. Đã đồng bộ lại bản mới nhất${latestVer !== undefined ? ` (v${latestVer})` : ""} từ máy chủ.`
         );
       } else if (res.source === "api" && res.data) {
         if (typeof res.data.videoId === "number") {
@@ -1030,8 +1030,8 @@ export default function Home() {
           s.id === "step-plan"
             ? { ...s, status: "completed" }
             : s.id === "step-cut"
-            ? { ...s, status: "running" }
-            : s
+              ? { ...s, status: "running" }
+              : s
         )
       );
 
@@ -1534,7 +1534,7 @@ export default function Home() {
         let backendHttpError: string | null = null;
         const clipRange = clipRanges[i] ?? { start: 0, end: 96, estimatedSec: 30 };
         const clipPrefix = clipsToAnalyze.length > 1 ? `[Video ${i + 1}/${clipsToAnalyze.length}] ` : "";
-        let closeProgressStream: () => void = () => {};
+        let closeProgressStream: () => void = () => { };
         const openClipProgressStream = (sessionProgressId: string) => {
           closeProgressStream();
           activeProgressStreamCloseRef.current?.();
@@ -2143,8 +2143,8 @@ export default function Home() {
       setExternalVideoUrl(playableUrl);
       setCurrentVideoHash(
         extractSha256FromStreamUrl(card.url) ||
-          extractSha256FromStreamUrl(playableUrl) ||
-          ""
+        extractSha256FromStreamUrl(playableUrl) ||
+        ""
       );
 
       // 2. Tải transcript và segments riêng biệt cho video này
@@ -2363,8 +2363,6 @@ export default function Home() {
           canViewStudio={canViewStudio}
           canViewReviewTable={canViewReviewTable}
           canViewLibrary={canViewLibrary}
-          canViewAiChat={canViewAiChat}
-          canViewTimeline={canViewTimeline}
           canViewTranscript={canViewTranscript}
           onTabChange={setActiveTab}
           onOpenTranscriptDrawer={() => setIsTranscriptOpen(true)}

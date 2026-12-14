@@ -5,12 +5,8 @@ import {
   Home,
   Wand2,
   FileText,
-  AudioWaveform,
-  Bot,
   Film,
   Subtitles,
-  Settings,
-  Lock,
   Crown,
   TableProperties,
   PanelLeftClose,
@@ -22,8 +18,6 @@ interface StudioSidebarProps {
   canViewStudio?: boolean;
   canViewReviewTable?: boolean;
   canViewLibrary?: boolean;
-  canViewAiChat?: boolean;
-  canViewTimeline?: boolean;
   canViewTranscript?: boolean;
   onTabChange: (tab: "studio" | "table") => void;
   onOpenTranscriptDrawer: () => void;
@@ -37,8 +31,6 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
   canViewStudio = true,
   canViewReviewTable = true,
   canViewLibrary = true,
-  canViewAiChat = true,
-  canViewTimeline = true,
   canViewTranscript = true,
   onTabChange,
   onOpenTranscriptDrawer,
@@ -114,28 +106,6 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
           </button>
         )}
 
-        {/* Audio Waveform */}
-        {canViewTimeline && (
-          <button
-            tabIndex={controlTabIndex}
-            title="Khoảng lặng âm thanh & Điểm cắt (B3)"
-            className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition"
-          >
-            <AudioWaveform className="w-5 h-5" />
-          </button>
-        )}
-
-        {/* Bot AI */}
-        {canViewAiChat && (
-          <button
-            tabIndex={controlTabIndex}
-            title="Trợ lý LLM Phân đoạn"
-            className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition"
-          >
-            <Bot className="w-5 h-5" />
-          </button>
-        )}
-
         {/* Video Library Drawer */}
         {canViewLibrary && (
           <button
@@ -173,22 +143,6 @@ export const StudioSidebar: React.FC<StudioSidebarProps> = ({
             <PanelLeftClose className="w-4 h-4" />
           </button>
         )}
-
-        <button
-          tabIndex={controlTabIndex}
-          title="Cấu hình hệ thống"
-          className="p-2.5 rounded-xl text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-white/10 transition"
-        >
-          <Settings className="w-5 h-5" />
-        </button>
-
-        <button
-          tabIndex={controlTabIndex}
-          title="Khóa dự án"
-          className="p-2.5 rounded-xl text-slate-400 dark:text-slate-500 hover:text-slate-700 dark:hover:text-slate-200 transition"
-        >
-          <Lock className="w-4 h-4" />
-        </button>
 
         {/* Pro Crown Badge */}
         <div

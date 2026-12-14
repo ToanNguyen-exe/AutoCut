@@ -34,6 +34,13 @@ import {
   normalizeRoleCode,
   togglePermissionKey,
 } from "@/lib/permissions";
+import { AdminFooter } from "@/components/AdminFooter";
+import { AdminHeader, AdminSection } from "@/components/AdminHeader";
+import {
+  DEFAULT_BG_COLOR,
+  THEME_STORAGE_KEY,
+  applyWebBackgroundColor,
+} from "@/components/ThemeColorPicker";
 import {
   ArrowLeft,
   CheckCircle2,
@@ -41,8 +48,6 @@ import {
   KeyRound,
   Loader2,
   Plus,
-  RefreshCw,
-  Scissors,
   Search,
   Shield,
   ShieldCheck,
@@ -109,8 +114,9 @@ export default function AdminDashboardPage() {
     Record<string, { ok: boolean; message: string }>
   >({});
 
-  // Global notice
+  // Global notice & theme state
   const [notice, setNotice] = useState<{ type: "success" | "error"; message: string } | null>(null);
+  const [themeBgColor, setThemeBgColor] = useState<string>(DEFAULT_BG_COLOR);
 
   const roleSelectionRef = useRef<{ mode: "create" | "edit"; code: string }>({
     mode: "edit",
@@ -218,6 +224,35 @@ export default function AdminDashboardPage() {
     () => providers.filter((p) => p.configured).length,
     [providers]
   );
+
+  const activeSection: AdminSection =
+    activeTab === "ai-keys" ? "ai-keys" : usersSubView === "roles" ? "roles" : "users";
+
+  const handleSelectSection = useCallback((section: AdminSection) => {
+    if (section === "ai-keys") {
+      setActiveTab("ai-keys");
+      return;
+    }
+    setActiveTab("users");
+    setUsersSubView(section === "roles" ? "roles" : "list");
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+      if (saved) {
+        setThemeBgColor(saved);
+        applyWebBackgroundColor(saved);
+      }
+    } catch {
+      // Bỏ qua lỗi đọc storage
+    }
+  }, []);
+
+  const handleThemeColorChange = useCallback((color: string) => {
+    setThemeBgColor(color);
+  }, []);
 
   const handleRoleChange = async (targetUser: AdminUserItem, nextRole: SystemRole) => {
     const uid = String(targetUser.id);
@@ -460,46 +495,24 @@ export default function AdminDashboardPage() {
   }
 
   return (
-    <div className="min-h-screen bg-[#f4f6f8] dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col">
-      {/* Header bar */}
-      <header className="h-14 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200 dark:border-white/10 px-4 sm:px-8 flex items-center justify-between sticky top-0 z-30">
-        <div className="flex items-center gap-3">
-          <button
-            type="button"
-            onClick={() => router.push("/")}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition cursor-pointer"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Studio</span>
-          </button>
-
-          <div className="flex items-center gap-2">
-            <div className="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center text-white">
-              <Scissors className="w-3.5 h-3.5" />
-            </div>
-            <h1 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
-              Bảng Quản Trị AutoCut
-            </h1>
-          </div>
-        </div>
-
-        <div className="flex items-center gap-2.5">
-          <button
-            type="button"
-            onClick={loadAllAdminData}
-            disabled={loadingUsers || loadingKeys}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 text-xs font-semibold text-slate-700 dark:text-slate-200 transition cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 ${loadingUsers || loadingKeys ? "animate-spin" : ""}`} />
-            <span>Làm mới</span>
-          </button>
-
-          <div className="hidden sm:flex items-center gap-2 px-3 py-1 rounded-full bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
-            <ShieldCheck className="w-3.5 h-3.5" />
-            <span>{currentUser.email}</span>
-          </div>
-        </div>
-      </header>
+    <div
+      className="min-h-screen bg-[#f4f6f8] dark:bg-slate-950 text-slate-800 dark:text-slate-100 flex flex-col transition-colors duration-300"
+      style={{ backgroundColor: themeBgColor }}
+    >
+      <AdminHeader
+        user={currentUser}
+        activeSection={activeSection}
+        onSelectSection={handleSelectSection}
+        usersCount={users.length}
+        rolesCount={roles.length || ADMIN_ROLE_OPTIONS.length}
+        configuredProvidersCount={configuredProvidersCount}
+        totalProvidersCount={providers.length || 4}
+        isRefreshing={loadingUsers || loadingKeys}
+        onRefresh={loadAllAdminData}
+        themeColor={themeBgColor}
+        onThemeColorChange={handleThemeColorChange}
+        onUserUpdate={(updatedUser) => setCurrentUser(updatedUser)}
+      />
 
       <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-8 py-6 space-y-5">
         {/* Global Feedback Banner */}
@@ -1423,6 +1436,13 @@ export default function AdminDashboardPage() {
           </section>
         )}
       </main>
+
+      <AdminFooter
+        activeSection={activeSection}
+        onSelectSection={handleSelectSection}
+        canPersistToDb={canPersistToDb}
+        currentRoleLabel={currentUser.roleName || currentUser.role}
+      />
     </div>
   );
 }
