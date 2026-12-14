@@ -9,11 +9,13 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
+import java.io.InputStream;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
 
 /**
  * F13 — Chứng minh chuỗi migration tự dựng được schema từ số 0.
@@ -178,5 +180,38 @@ class FlywayBaselineTest {
             Assertions.assertNull(rs.getString("cloud_url"),
                     "cloud_url phải cho phép NULL (AD-3: chỉ cần r2_key)");
         }
+    }
+
+    @Test
+    @DisplayName("application.properties bỏ qua được migration ở tương lai (FUTURE_SUCCESS) khi dùng chung DB")
+    void ignoresFutureMigrationInSharedDatabase() throws Exception {
+        Properties props = new Properties();
+        try (InputStream is = getClass().getClassLoader().getResourceAsStream("application.properties")) {
+            Assertions.assertNotNull(is, "Phải tìm thấy application.properties");
+            props.load(is);
+        }
+        String rawPatterns = props.getProperty("spring.flyway.ignore-migration-patterns", "");
+        String[] patterns = rawPatterns.split(",");
+
+        DataSource ds = freshDb("f13_future_toleration");
+        flyway(ds).migrate();
+
+        try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+            s.execute("INSERT INTO \"flyway_schema_history\" "
+                    + "(\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"execution_time\", \"success\") "
+                    + "VALUES (99, '209912312359', 'future branch migration', 'SQL', 'V209912312359__future.sql', 12345, 'teammate', 10, TRUE)");
+        }
+
+        var val = Flyway.configure()
+                .dataSource(ds)
+                .locations("classpath:db/migration")
+                .outOfOrder(true)
+                .ignoreMigrationPatterns(patterns)
+                .load()
+                .validateWithResult();
+
+        Assertions.assertTrue(val.validationSuccessful,
+                "ignore-migration-patterns phải bỏ qua cả migration tương lai từ nhánh khác: "
+                        + (val.errorDetails != null ? val.errorDetails.errorMessage : ""));
     }
 }
