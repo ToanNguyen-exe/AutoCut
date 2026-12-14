@@ -9,11 +9,13 @@ import org.junit.jupiter.api.Test;
 import org.springframework.jdbc.datasource.DriverManagerDataSource;
 
 import javax.sql.DataSource;
+import java.io.InputStream;
 import java.sql.Connection;
 import java.sql.ResultSet;
 import java.sql.Statement;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Properties;
 
 /**
  * F13 — Chứng minh chuỗi migration tự dựng được schema từ số 0.
@@ -55,9 +57,9 @@ class FlywayBaselineTest {
 
         Assertions.assertTrue(result.success, "Migration phải thành công");
         // V1 + auth (F01) + provider_secrets (F07) + jobs (F09) + rbac (F02)
-        // + user_plans (F02b) + uploads (F11) + audit (F08)
-        Assertions.assertEquals(8, result.migrationsExecuted,
-                "DB rỗng phải chạy đủ 8 migration, không phải baseline");
+        // + user_plans (F02b) + uploads (F11) + audit (F08) + custom_roles
+        Assertions.assertEquals(9, result.migrationsExecuted,
+                "DB rỗng phải chạy đủ 9 migration, không phải baseline");
 
         List<String> tables = new ArrayList<>();
         try (Connection c = ds.getConnection(); Statement s = c.createStatement();
@@ -68,7 +70,8 @@ class FlywayBaselineTest {
         }
 
         for (String expected : List.of("users", "videos", "transcripts", "sections", "topics", "video_parts",
-                "refresh_tokens", "auth_tickets", "provider_secrets", "jobs", "video_access", "plans", "uploads")) {
+                "refresh_tokens", "auth_tickets", "provider_secrets", "jobs", "video_access", "plans",
+                "uploads", "audit_logs", "system_roles")) {
             Assertions.assertTrue(tables.contains(expected), "Thiếu bảng: " + expected + " — có: " + tables);
         }
     }
@@ -111,12 +114,12 @@ class FlywayBaselineTest {
 
         MigrateResult result = f.migrate();
 
-        // V1 được đánh dấu BASELINE (không chạy lại), chạy tiếp 7 migration còn lại
-        Assertions.assertEquals(7, result.migrationsExecuted,
-                "DB đã có bảng: phải baseline V1 (không chạy V1) và chạy 7 migration còn lại");
+        // V1 được đánh dấu BASELINE (không chạy lại), chạy tiếp 8 migration còn lại
+        Assertions.assertEquals(8, result.migrationsExecuted,
+                "DB đã có bảng: phải baseline V1 (không chạy V1) và chạy 8 migration còn lại");
 
         MigrationInfo[] applied = f.info().applied();
-        Assertions.assertEquals(8, applied.length, "Phải có 8 mục (V1 BASELINE + 7 migration) trong lịch sử");
+        Assertions.assertEquals(9, applied.length, "Phải có 9 mục (V1 BASELINE + 8 migration) trong lịch sử");
         Assertions.assertEquals("1", applied[0].getVersion().getVersion());
         Assertions.assertEquals("BASELINE", applied[0].getType().name());
         Assertions.assertEquals("202611251030", applied[1].getVersion().getVersion());
@@ -126,6 +129,7 @@ class FlywayBaselineTest {
         Assertions.assertEquals("202612021500", applied[5].getVersion().getVersion());
         Assertions.assertEquals("202612041400", applied[6].getVersion().getVersion());
         Assertions.assertEquals("202612071200", applied[7].getVersion().getVersion());
+        Assertions.assertEquals("202612111000", applied[8].getVersion().getVersion());
     }
 
     @Test
@@ -176,5 +180,52 @@ class FlywayBaselineTest {
             Assertions.assertNull(rs.getString("cloud_url"),
                     "cloud_url phải cho phép NULL (AD-3: chỉ cần r2_key)");
         }
+    }
+
+    @Test
+    @DisplayName("Cấu hình chung KHÔNG che migration tương lai; chỉ profile dev mới che")
+    void futureMigrationTolerationIsDevOnly() throws Exception {
+        Properties base = new Properties();
+        try (InputStream is = getClass().getClassLoader().getResourceAsStream("application.properties")) {
+            Assertions.assertNotNull(is, "Phải tìm thấy application.properties");
+            base.load(is);
+        }
+        String basePatterns = base.getProperty("spring.flyway.ignore-migration-patterns", "");
+        Assertions.assertFalse(basePatterns.contains("future"),
+                "application.properties không được chứa *:future — nó che luôn trường hợp nhánh "
+                        + "có ít migration hơn DB, khiến migration không được áp mà không báo gì. "
+                        + "Hiện tại: " + basePatterns);
+
+        Properties dev = new Properties();
+        try (InputStream is = getClass().getClassLoader().getResourceAsStream("application-dev.properties")) {
+            Assertions.assertNotNull(is, "Phải tìm thấy application-dev.properties (nơi duy nhất được phép có *:future)");
+            dev.load(is);
+        }
+        String devPatterns = dev.getProperty("spring.flyway.ignore-migration-patterns", "");
+        Assertions.assertTrue(devPatterns.contains("future"),
+                "application-dev.properties phải chứa *:future để dùng chung DB Neon giữa các nhánh. "
+                        + "Hiện tại: " + devPatterns);
+
+        // Và *:future thật sự có tác dụng khi được bật — kiểm bằng Flyway thật.
+        DataSource ds = freshDb("f13_future_toleration");
+        flyway(ds).migrate();
+
+        try (Connection c = ds.getConnection(); Statement s = c.createStatement()) {
+            s.execute("INSERT INTO \"flyway_schema_history\" "
+                    + "(\"installed_rank\", \"version\", \"description\", \"type\", \"script\", \"checksum\", \"installed_by\", \"execution_time\", \"success\") "
+                    + "VALUES (99, '209912312359', 'future branch migration', 'SQL', 'V209912312359__future.sql', 12345, 'teammate', 10, TRUE)");
+        }
+
+        var val = Flyway.configure()
+                .dataSource(ds)
+                .locations("classpath:db/migration")
+                .outOfOrder(true)
+                .ignoreMigrationPatterns(devPatterns.split(","))
+                .load()
+                .validateWithResult();
+
+        Assertions.assertTrue(val.validationSuccessful,
+                "Khi bật *:future (profile dev) phải bỏ qua được migration tương lai: "
+                        + (val.errorDetails != null ? val.errorDetails.errorMessage : ""));
     }
 }

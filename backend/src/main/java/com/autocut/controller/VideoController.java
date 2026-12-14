@@ -136,6 +136,15 @@ public class VideoController {
         return planService != null && planService.requiresWatermark(principal);
     }
 
+    /** Phân quyền tính năng theo role (null trong test dựng tay; production luôn có). */
+    private com.autocut.auth.RolePermissionService rolePermissionService;
+
+    private void requireRoleFeature(com.autocut.auth.AuthPrincipal principal, String featureKey) {
+        if (rolePermissionService != null) {
+            rolePermissionService.requireFeature(principal, featureKey);
+        }
+    }
+
     /** Ghi nhật ký an toàn: thiếu bean (test dựng tay) thì bỏ qua, không NPE. */
     private void audit(com.autocut.auth.AuthPrincipal principal,
                        com.autocut.audit.AuditAction action,
@@ -286,6 +295,11 @@ public class VideoController {
         this.planService = planService;
     }
 
+    @Autowired
+    public void setRolePermissionService(com.autocut.auth.RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
+    }
+
 
 
     /**
@@ -312,7 +326,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestParam("file") MultipartFile file) {
-
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_UPLOAD_VIDEO);
         if (file.isEmpty()) {
 
             return ResponseEntity.badRequest().body(Map.of("error", "File video rỗng!"));
@@ -932,7 +946,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> request) {
-
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_AI_ANALYZE);
         String videoName = (String) request.getOrDefault("videoName", "video.mp4");
 
         String lessonName = (String) request.getOrDefault("lesson", videoName);
@@ -1507,6 +1521,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> payload) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_SAVE_PROJECT);
         // F02 FR-7: thư mục output phải theo user trong JWT. Trước đây lấy
         // payload["user"], nên gửi {"user":"A"} là ghi đè dự án của A — vừa rò
         // dữ liệu vừa phá dữ liệu người khác. Body giờ bị bỏ qua hoàn toàn.
@@ -1723,6 +1738,7 @@ public class VideoController {
         }
         // Sửa phân đoạn là EDIT: REVIEWER xem được nhưng không sửa (F02 FR-2).
         accessService.require(principal, id, com.autocut.auth.Permission.EDIT);
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EDIT_SEGMENTS);
         int count = segmentPersistenceService.saveSegmentsToDatabase(id, segments);
         return ResponseEntity.ok(Map.of(
             "status", "SUCCESS",
@@ -1745,6 +1761,7 @@ public class VideoController {
         }
         // Xoá là sửa nội dung — cần EDIT, không phải chỉ VIEW.
         accessService.require(principal, id, com.autocut.auth.Permission.EDIT);
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EDIT_SEGMENTS);
         boolean deleted = segmentPersistenceService.deleteSegment(id, segmentId);
         // F08: xoá phân đoạn là thao tác phá huỷ — phải truy được ai làm.
         if (deleted) {
@@ -2051,6 +2068,7 @@ public class VideoController {
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> payload,
             @RequestParam(value = "async", defaultValue = "false") boolean async) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
         // F02 FR-7: chốt khoá thư mục ngay tại request thread. Truyền chuỗi đã
         // suy ra vào closure thay vì đọc lại SecurityContext trong luồng async —
         // luồng nền không mang SecurityContext nên sẽ ném hoặc rơi về "admin".
@@ -2269,6 +2287,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody CutRequestDTO request) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
         try {
             // F02 FR-7: thư mục output/users/<khoá> lấy từ JWT, không từ body.
             boolean watermark = requiresWatermark(principal);
@@ -2303,19 +2322,18 @@ public class VideoController {
                                           jakarta.servlet.http.HttpServletResponse response) {
         Path root = outputRoot();
 
-        // F02 FR-7: giới hạn trong output/users/<userId của người gọi>. Trước đây
-        // chỉ kẹp trong output/ nên biết đường dẫn là tải được clip của người khác.
+        // F02 FR-7: giới hạn trong output/users/<userId của người gọi> (hỗ trợ cả prefix
+        // users/<userId>/... do frontend normalizeClipPath gửi lên và file trong combined/).
         String ownerKey = ownerFolderKey(principal);
-        Path userScope = root.resolve("users").resolve(ownerKey);
 
         // F04: trước đây `Paths.get(filePath)` được dùng trước tiên nên
         // ?path=.env trả về nguyên nội dung tệp — lộ toàn bộ key.
         Path target;
         try {
-            target = SafePaths.resolveWithin(userScope, filePath);
+            target = resolveOwnedOutputPath(root, ownerKey, filePath, true);
         } catch (PathOutsideRootException e) {
-            log.warn("Chặn tải clip ngoài thư mục cho phép: input='{}', gốc='{}', ip={}",
-                    abbreviate(filePath), userScope, currentRequestIp());
+            log.warn("Chặn tải clip ngoài thư mục cho phép: input='{}', ip={}",
+                    abbreviate(filePath), currentRequestIp());
             return ResponseEntity.badRequest().build();
         }
 
@@ -2350,23 +2368,30 @@ public class VideoController {
         // chỉ chặn thư mục gốc dùng chung, nên biết đường dẫn là xoá được clip
         // đã xuất của người khác.
         String ownerKey = ownerFolderKey(principal);
-        Path userScope = root.resolve("users").resolve(ownerKey);
+        Path userScope = SafePaths.resolveWithin(root, "users/" + ownerKey);
+        Path combinedDir = SafePaths.resolveWithin(root, "combined");
 
         Path target;
         try {
-            target = SafePaths.resolveWithin(userScope, dirPath).toAbsolutePath().normalize();
+            target = resolveOwnedOutputPath(root, ownerKey, dirPath, true).toAbsolutePath().normalize();
         } catch (PathOutsideRootException e) {
             log.warn("Chặn xoá thư mục ngoài output: input='{}'", abbreviate(dirPath));
             return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Đường dẫn không hợp lệ"));
         }
 
-        Path scopeAbs = userScope.toAbsolutePath().normalize();
-        Path relative = scopeAbs.relativize(target);
-        String firstSegment = relative.getNameCount() > 0 ? relative.getName(0).toString() : "";
-        if (target.equals(scopeAbs) || firstSegment.isBlank()
-                || (relative.getNameCount() < 2 && SHARED_OUTPUT_DIRS.contains(firstSegment))) {
-            log.warn("Chặn xoá thư mục gốc dùng chung trong output: {}", relative);
-            return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Không được xoá thư mục gốc"));
+        if (target.startsWith(combinedDir)) {
+            if (target.equals(combinedDir) || Files.isDirectory(target)) {
+                log.warn("Chặn xoá thư mục gốc dùng chung trong output: {}", dirPath);
+                return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Không được xoá thư mục gốc"));
+            }
+        } else {
+            Path relative = userScope.relativize(target);
+            String firstSegment = relative.getNameCount() > 0 ? relative.getName(0).toString() : "";
+            if (target.equals(userScope) || firstSegment.isBlank()
+                    || (relative.getNameCount() < 2 && SHARED_OUTPUT_DIRS.contains(firstSegment))) {
+                log.warn("Chặn xoá thư mục gốc dùng chung trong output: {}", relative);
+                return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Không được xoá thư mục gốc"));
+            }
         }
 
         if (!Files.exists(target)) {
@@ -2408,7 +2433,10 @@ public class VideoController {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
 
-        String disposition = dispositionType + "; filename=\"" + fileName + "\"";
+        String disposition = ContentDisposition.builder(dispositionType)
+                .filename(fileName, StandardCharsets.UTF_8)
+                .build()
+                .toString();
         long start = 0;
         long end = length - 1;
         boolean partial = false;
@@ -2529,16 +2557,17 @@ public class VideoController {
         try {
             Path root = outputRoot();
             Path scope = root;
+            String safeUser = "";
             if (user != null && !user.isBlank()) {
-                String safeUser = user.replaceAll("[^a-zA-Z0-9_.-]", "_");
-                scope = scope.resolve("users").resolve(safeUser);
+                safeUser = user.replaceAll("[^a-zA-Z0-9_.-]", "_");
+                scope = SafePaths.resolveWithin(root, "users/" + safeUser);
             }
             Path outputDir = SafePaths.resolveWithin(scope, sanitizeFolderSegment(lesson));
 
             if (paths != null && !paths.isEmpty()) {
                 List<Path> selectedFiles = new ArrayList<>();
                 for (String rawPath : paths) {
-                    Path resolved = SafePaths.resolveWithin(root, rawPath);
+                    Path resolved = resolveOwnedOutputPath(root, safeUser, rawPath, true);
                     if (Files.isRegularFile(resolved) && hasAllowedClipExtension(resolved)) {
                         selectedFiles.add(resolved);
                     }
@@ -2689,6 +2718,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> payload) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
         List<?> rawClips = (List<?>) payload.get("clips");
         if (rawClips == null || rawClips.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -2795,6 +2825,7 @@ public class VideoController {
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody(required = false) Map<String, Object> payload,
             @RequestParam(value = "async", defaultValue = "false") boolean async) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
         String ownerKey = ownerFolderKey(principal);
         final boolean watermark = requiresWatermark(principal);
         if (async || isAsyncPayload(payload)) {
@@ -3376,6 +3407,43 @@ public class VideoController {
             return fromCwd;
         }
         return fromProjectRoot;
+    }
+
+    private Path resolveOwnedOutputPath(Path root, String ownerKey, String rawPath, boolean allowCombined) {
+        Path userScope = (ownerKey != null && !ownerKey.isBlank())
+                ? SafePaths.resolveWithin(root, "users/" + ownerKey)
+                : SafePaths.resolveWithin(root, ".");
+        if (rawPath == null || rawPath.isBlank()) {
+            return SafePaths.resolveWithin(userScope, rawPath);
+        }
+
+        String normalized = rawPath.trim().replace('\\', '/');
+        if (ownerKey != null && !ownerKey.isBlank()) {
+            String userPrefix = "users/" + ownerKey + "/";
+            if (normalized.startsWith(userPrefix)) {
+                return SafePaths.resolveWithin(userScope, normalized.substring(userPrefix.length()));
+            }
+        }
+
+        if (allowCombined) {
+            Path combinedDir = SafePaths.resolveWithin(root, "combined");
+            if ("combined".equals(normalized) || "combined/".equals(normalized)) {
+                return combinedDir;
+            }
+            if (normalized.startsWith("combined/")) {
+                return SafePaths.resolveWithin(combinedDir, normalized.substring("combined/".length()));
+            }
+            try {
+                Path candidate = Paths.get(rawPath.trim());
+                if (candidate.isAbsolute() && candidate.toAbsolutePath().normalize().startsWith(combinedDir)) {
+                    return SafePaths.resolveWithin(combinedDir, rawPath);
+                }
+            } catch (java.nio.file.InvalidPathException ignored) {
+                // Để SafePaths xử lý đường dẫn không hợp lệ bên dưới.
+            }
+        }
+
+        return SafePaths.resolveWithin(userScope, rawPath);
     }
 
     private static boolean hasAllowedClipExtension(Path path) {

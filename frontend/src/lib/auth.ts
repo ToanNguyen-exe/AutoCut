@@ -13,12 +13,23 @@ import {
 export function mapBackendUser(dto: BackendUserDto): User {
   const displayName = dto.full_name || dto.email || "Người dùng";
   const initial = displayName.trim().charAt(0).toUpperCase() || "U";
+  const permissions =
+    dto.permissions &&
+    Array.isArray(dto.permissions.visibility) &&
+    Array.isArray(dto.permissions.features)
+      ? {
+          visibility: [...dto.permissions.visibility],
+          features: [...dto.permissions.features],
+        }
+      : undefined;
   return {
     id: String(dto.id),
     username: dto.email,
     name: displayName,
     fullName: dto.full_name,
     role: dto.role || "INSTRUCTOR",
+    roleName: dto.role_name,
+    permissions,
     email: dto.email,
     avatar: initial,
     avatarColor: dto.role === "ADMIN" ? "from-indigo-600 to-blue-600" : "from-emerald-600 to-teal-600",
@@ -38,6 +49,8 @@ function saveUserMetadata(user: User): void {
     name: user.name,
     fullName: user.fullName,
     role: user.role,
+    roleName: user.roleName,
+    permissions: user.permissions,
     email: user.email,
     avatar: user.avatar,
     avatarColor: user.avatarColor,

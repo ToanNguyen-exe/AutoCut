@@ -1,6 +1,8 @@
 package com.autocut.audit;
 
 import com.autocut.auth.AuthPrincipal;
+import com.autocut.auth.RolePermissionService;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -33,9 +35,15 @@ public class AuditController {
     static final int DEFAULT_PAGE_SIZE = 20;
 
     private final AuditLogRepository repository;
+    private RolePermissionService rolePermissionService;
 
     public AuditController(AuditLogRepository repository) {
         this.repository = repository;
+    }
+
+    @Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
     @GetMapping
@@ -49,7 +57,10 @@ public class AuditController {
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "20") int size) {
 
-        if (principal == null || !"ADMIN".equalsIgnoreCase(principal.role())) {
+        boolean allowed = rolePermissionService != null
+                ? rolePermissionService.canManageUsersRoles(principal)
+                : (principal != null && "ADMIN".equalsIgnoreCase(principal.role()));
+        if (!allowed) {
             return forbidden();
         }
 
