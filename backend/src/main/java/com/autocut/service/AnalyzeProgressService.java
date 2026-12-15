@@ -56,7 +56,15 @@ public class AnalyzeProgressService {
     private static final Logger log = LoggerFactory.getLogger(AnalyzeProgressService.class);
 
     private static final Pattern PROGRESS_ID_PATTERN = Pattern.compile("^[a-zA-Z0-9-]{8,64}$");
-    public static final long DEFAULT_SSE_TIMEOUT_MS = 10 * 60 * 1_000L;
+
+    /**
+     * Trần thời gian sống của một kênh SSE, tính bằng mili giây.
+     *
+     * <p>Mặc định 60 phút vì video bài giảng dài (2 giờ) mất 8–14 phút mới phân tích
+     * xong; trần 10 phút cũ làm emitter đóng giữa chừng. Đặt qua
+     * {@code autocut.analyze.sse-timeout-minutes}.
+     */
+    public static final long DEFAULT_SSE_TIMEOUT_MS = 60 * 60 * 1_000L;
     public static final long HEARTBEAT_INTERVAL_MS = 15_000L;
     public static final long STALE_FILE_TTL_MS = 60 * 60 * 1_000L;
     public static final long FINISHED_CLEANUP_DELAY_MS = 45_000L;
@@ -72,6 +80,7 @@ public class AnalyzeProgressService {
     private final int maxGlobalStreams;
     private final int maxStreamsPerOwner;
     private final long finishedCleanupDelayMs;
+    private volatile long sseTimeoutMs = DEFAULT_SSE_TIMEOUT_MS;
 
     public AnalyzeProgressService() {
         this(DEFAULT_MAX_GLOBAL_STREAMS, DEFAULT_MAX_STREAMS_PER_OWNER, FINISHED_CLEANUP_DELAY_MS);
@@ -81,6 +90,26 @@ public class AnalyzeProgressService {
         this.maxGlobalStreams = Math.max(1, maxGlobalStreams);
         this.maxStreamsPerOwner = Math.max(1, maxStreamsPerOwner);
         this.finishedCleanupDelayMs = Math.max(0L, finishedCleanupDelayMs);
+    }
+
+    /**
+     * Đặt trần thời gian sống của kênh SSE theo phút, đọc từ
+     * {@code autocut.analyze.sse-timeout-minutes}.
+     *
+     * <p>Dùng setter để {@link com.autocut.config.AnalyzeConfig} tiêm được mà không phải
+     * thêm tham số constructor (đã có sẵn constructor cho test).
+     */
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setSseTimeoutMinutes(
+            @org.springframework.beans.factory.annotation.Value("${autocut.analyze.sse-timeout-minutes:60}")
+            long sseTimeoutMinutes) {
+        this.sseTimeoutMs = Math.max(1L, sseTimeoutMinutes) * 60_000L;
+        log.info("[SSE] Trần thời gian kênh tiến trình: {} phút", Math.max(1L, sseTimeoutMinutes));
+    }
+
+    /** Trần thời gian sống hiện hành của kênh SSE (mili giây) — dùng cho test. */
+    public long getSseTimeoutMs() {
+        return sseTimeoutMs;
     }
 
     public int getActiveStreamCount() {
@@ -310,11 +339,17 @@ public class AnalyzeProgressService {
     /**
      * Mở kênh SSE có kiểm quyền F02/AD-2 và giới hạn số kết nối đồng thời F10.
      *
+     * <p>Thời gian sống lấy từ {@code autocut.analyze.sse-timeout-minutes} (mặc định 60
+     * phút). Bản cũ hard-code 10 phút: video 2 giờ phân tích mất 8–14 phút nên emitter
+     * tự đóng giữa chừng, trình duyệt thấy stream đứt và hiện "đã dừng" trong khi máy
+     * chủ vẫn đang chạy. Heartbeat {@code : ping} 15 giây đã giữ kết nối sống, nên
+     * trần thời gian chỉ cần đủ rộng chứ không phải để chống treo.
+     *
      * @throws AuthException 400 nếu {@code progressId} sai định dạng, 404 nếu phiên không tồn tại
      *                       hoặc không thuộc người gọi, 503 nếu máy chủ chạm trần kết nối SSE.
      */
     public SseEmitter openAuthorizedStream(String progressId, AuthPrincipal principal) {
-        return openAuthorizedStream(progressId, principal, DEFAULT_SSE_TIMEOUT_MS);
+        return openAuthorizedStream(progressId, principal, sseTimeoutMs);
     }
 
     SseEmitter openAuthorizedStream(String progressId, AuthPrincipal principal, long timeoutMs) {
