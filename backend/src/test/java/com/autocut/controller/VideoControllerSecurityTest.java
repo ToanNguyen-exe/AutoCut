@@ -268,6 +268,50 @@ class VideoControllerSecurityTest {
     }
 
     @Test
+    @DisplayName("F02 + F23: download-zip với paths KHÔNG được đọc chéo clip .mp4/.srt của người khác, vẫn gom .srt của chính mình")
+    void downloadZipWithPathsBlocksForeignUserAndIncludesOwnSiblingSrt() throws Exception {
+        Path ownLessonDir = Files.createDirectories(
+                outputRoot.resolve("users").resolve(String.valueOf(TEST_USER_A)).resolve("Bai08"));
+        Files.write(ownLessonDir.resolve("clip_01.mp4"), new byte[]{1, 2, 3});
+        Files.writeString(ownLessonDir.resolve("clip_01.srt"), "1\n00:00:00,000 --> 00:00:01,500\nXin chào.\n\n");
+
+        Path foreignLessonDir = Files.createDirectories(
+                outputRoot.resolve("users").resolve("9999").resolve("Bai08"));
+        Files.write(foreignLessonDir.resolve("secret.mp4"), new byte[]{9, 9, 9});
+        Files.writeString(foreignLessonDir.resolve("secret.srt"), "1\n00:00:00,000 --> 00:00:01,500\nBí mật.\n\n");
+
+        // Chính chủ vẫn tải được cả .mp4 lẫn .srt đính kèm khi truyền đường dẫn dạng users/<self>/...
+        byte[] ownZip = mvc.perform(get("/api/video/download-zip")
+                        .param("lesson", "Bai08")
+                        .param("paths", "users/" + TEST_USER_A + "/Bai08/clip_01.mp4"))
+                .andExpect(status().isOk())
+                .andReturn()
+                .getResponse()
+                .getContentAsByteArray();
+
+        try (java.util.zip.ZipInputStream zis = new java.util.zip.ZipInputStream(new java.io.ByteArrayInputStream(ownZip))) {
+            java.util.List<String> names = new java.util.ArrayList<>();
+            java.util.zip.ZipEntry entry;
+            while ((entry = zis.getNextEntry()) != null) {
+                names.add(entry.getName());
+            }
+            Assertions.assertEquals(List.of("clip_01.mp4", "clip_01.srt"), names);
+        }
+
+        // Truyền đường dẫn của user khác (9999) phải bị từ chối (404 hoặc 400), tuyệt đối không trả 200
+        mvc.perform(get("/api/video/download-zip")
+                        .param("lesson", "Bai08")
+                        .param("paths", "users/9999/Bai08/secret.mp4"))
+                .andExpect(status().is4xxClientError());
+
+        // Kể cả trỏ bằng đường dẫn tuyệt đối sang thư mục user khác cũng bị chặn 400
+        mvc.perform(get("/api/video/download-zip")
+                        .param("lesson", "Bai08")
+                        .param("paths", foreignLessonDir.resolve("secret.mp4").toAbsolutePath().toString()))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test
     @DisplayName("render nhận tên bài học tiếng Việt thay vì chặn 400")
     void renderAcceptsVietnameseLessonName() throws Exception {
         String body = "{\"video\":\"v.mp4\",\"lesson\":\"Bài giảng Lập trình Web (2 Giờ)\",\"segments\":[]}";

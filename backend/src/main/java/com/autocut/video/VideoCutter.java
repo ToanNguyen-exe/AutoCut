@@ -1,6 +1,8 @@
 package com.autocut.video;
 
 import com.autocut.service.ConfigService;
+import com.autocut.subtitle.SubtitleStyle;
+import jakarta.annotation.PostConstruct;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -8,7 +10,9 @@ import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -16,6 +20,7 @@ import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
+import java.util.regex.Pattern;
 
 /**
  * Service cắt video chính xác từng khung hình bằng FFmpeg (Task [P15]).
@@ -35,6 +40,11 @@ public class VideoCutter {
 
     /** Kết quả dò NVENC một lần duy nhất; null = chưa dò. */
     private volatile Boolean nvencAvailable;
+
+    /** F23 §6.3: Cache kết quả dò bộ lọc subtitles (libass) theo đường dẫn ffmpeg. */
+    private static final Map<String, Boolean> SUBTITLES_FILTER_CACHE = new ConcurrentHashMap<>();
+    private static final Pattern SUBTITLES_FILTER_PATTERN = Pattern.compile("(?m)^\\s*[A-Z.]{2,}\\s+subtitles\\b");
+    private volatile Boolean subtitlesFilterOverride;
 
     public VideoCutter() {
         this(new VideoProps(), null);
@@ -74,20 +84,203 @@ public class VideoCutter {
     }
 
     /**
-     * Dựng lệnh FFmpeg re-encode với bộ mã hoá chỉ định.
-     * NVENC dùng -rc vbr -cq thay cho -crf của libx264.
+     * F23 §6.3: Kiểm tra bộ lọc {@code subtitles} (libass) lúc khởi động, lưu vào cache.
+     */
+    @PostConstruct
+    void probeSubtitlesFilterOnStartup() {
+        boolean supported = isSubtitlesFilterAvailable();
+        if (supported) {
+            log.info("FFmpeg hỗ trợ libass (bộ lọc subtitles) — sẵn sàng ghi cứng phụ đề.");
+        } else {
+            log.warn("FFmpeg hiện tại KHÔNG hỗ trợ libass (bộ lọc subtitles) — chỉ hỗ trợ xuất phụ đề mềm .srt/.vtt.");
+        }
+    }
+
+    /** Cho phép kiểm thử đơn vị ép trạng thái libass mà không phụ thuộc môi trường máy chạy. */
+    public void setSubtitlesFilterOverride(Boolean override) {
+        this.subtitlesFilterOverride = override;
+    }
+
+    /**
+     * Kiểm tra ffmpeg hiện tại có hỗ trợ bộ lọc {@code subtitles} (libass) hay không.
+     */
+    public boolean isSubtitlesFilterAvailable() {
+        if (subtitlesFilterOverride != null) {
+            return subtitlesFilterOverride;
+        }
+        String ffmpeg = videoProps != null && videoProps.getFfmpegPath() != null
+                ? videoProps.getFfmpegPath()
+                : "ffmpeg";
+        return SUBTITLES_FILTER_CACHE.computeIfAbsent(ffmpeg, VideoCutter::probeSubtitlesFilter);
+    }
+
+    private static boolean probeSubtitlesFilter(String ffmpegPath) {
+        try {
+            Process p = new ProcessBuilder(ffmpegPath, "-hide_banner", "-filters").start();
+            CompletableFuture<String> out = StreamUtil.readStreamAsync(p.getInputStream());
+            CompletableFuture<String> err = StreamUtil.readStreamAsync(p.getErrorStream());
+            boolean done = p.waitFor(10, TimeUnit.SECONDS);
+            if (done && p.exitValue() == 0) {
+                String text = out.get(5, TimeUnit.SECONDS);
+                return text != null && SUBTITLES_FILTER_PATTERN.matcher(text).find();
+            }
+            p.destroyForcibly();
+            log.debug("Dò bộ lọc subtitles thất bại (done={}, err={})", done, err.getNow(""));
+        } catch (Exception ex) {
+            log.debug("Không thể dò bộ lọc subtitles của ffmpeg: {}", ex.getMessage());
+        }
+        return false;
+    }
+
+    /**
+     * Escape đường dẫn dùng bên trong dấu nháy đơn {@code '...'} của bộ lọc {@code subtitles=...} (F23 §6.3).
+     * Trên Windows chuyển {@code \} thành {@code /} và escape {@code :} thành {@code \:} để vượt qua cả 2 tầng parse của FFmpeg.
+     */
+    public static String escapeFilterPath(String rawPath) {
+        if (rawPath == null || rawPath.isBlank()) {
+            return "";
+        }
+        String normalized = rawPath.replace('\\', '/');
+        StringBuilder sb = new StringBuilder(normalized.length() + 16);
+        for (int i = 0; i < normalized.length(); i++) {
+            char ch = normalized.charAt(i);
+            switch (ch) {
+                case ':' -> sb.append("\\:");
+                case '\'' -> sb.append("'\\\\\\''");
+                case '[' -> sb.append("\\[");
+                case ']' -> sb.append("\\]");
+                default -> sb.append(ch);
+            }
+        }
+        return sb.toString();
+    }
+
+    /**
+     * Tạo chuỗi bộ lọc {@code subtitles=...} cho FFmpeg (dùng bên trong {@code -filter_complex}) khi ghi cứng phụ đề (F23 FR-6).
+     */
+    String buildSubtitleFilter(Path subtitleFile, SubtitleStyle style) {
+        SubtitleStyle effectiveStyle = style != null ? style : SubtitleStyle.DEFAULT;
+        String fontName = videoProps != null ? videoProps.getSubtitleFont() : "Noto Sans";
+        StringBuilder vf = new StringBuilder("subtitles=filename='");
+        vf.append(escapeFilterPath(subtitleFile.toString()));
+        vf.append("':charenc=UTF-8");
+
+        String fontsDir = resolveSubtitleFontsDir();
+        if (fontsDir != null && !fontsDir.isBlank()) {
+            vf.append(":fontsdir='").append(escapeFilterPath(fontsDir)).append('\'');
+        }
+        vf.append(":force_style='").append(effectiveStyle.toAssForceStyle(fontName)).append('\'');
+        return vf.toString();
+    }
+
+    private String resolveSubtitleFontsDir() {
+        if (videoProps != null && videoProps.getSubtitleFontsDir() != null && !videoProps.getSubtitleFontsDir().isBlank()) {
+            return videoProps.getSubtitleFontsDir().trim();
+        }
+        // Tự động phát hiện thư mục font đi kèm dự án nếu tồn tại và có tệp font thật
+        List<Path> candidates = List.of(
+                Paths.get("backend", "assets", "fonts"),
+                Paths.get("assets", "fonts")
+        );
+        for (Path dir : candidates) {
+            if (Files.isDirectory(dir)) {
+                try (var stream = Files.list(dir)) {
+                    boolean hasFont = stream.anyMatch(p -> {
+                        String n = p.getFileName().toString().toLowerCase(Locale.ROOT);
+                        return n.endsWith(".ttf") || n.endsWith(".otf");
+                    });
+                    if (hasFont) {
+                        return dir.toAbsolutePath().toString();
+                    }
+                } catch (Exception ex) {
+                    log.debug("Không thể quét thư mục font {}: {}", dir, ex.getMessage());
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Dựng biểu thức {@code -filter_complex} hợp nhất cho watermark (F44) và/hoặc ghi cứng phụ đề (F23).
+     * Không bao giờ kết hợp {@code -vf} song song với {@code -filter_complex} vì FFmpeg cấm hai tùy chọn cùng lúc.
+     */
+    String buildVideoFilterComplex(
+            VideoWatermark.OverlaySpec watermarkSpec,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        if (watermarkSpec == null && subtitleFile == null) {
+            return null;
+        }
+        if (watermarkSpec != null && subtitleFile == null) {
+            return VideoWatermark.buildSingleOverlayFilter(watermarkSpec);
+        }
+        String subtitleFilter = buildSubtitleFilter(subtitleFile, subtitleStyle);
+        if (watermarkSpec == null) {
+            return "[0:v]" + subtitleFilter + "[vout]";
+        }
+        return String.format(
+                "[1:v]scale=-1:%d:flags=lanczos[wm];[0:v]%s[vsub];[vsub][wm]overlay=%d:%d:format=auto[vout]",
+                watermarkSpec.wmHeight(),
+                subtitleFilter,
+                watermarkSpec.padding(),
+                watermarkSpec.padding()
+        );
+    }
+
+    /**
+     * Dựng lệnh FFmpeg re-encode với bộ mã hoá chỉ định (không phụ đề, không watermark).
      */
     List<String> buildCommandWithEncoder(String inputSource, File outputFile, String startStr, String endStr, String encoder) {
-        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, null);
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, null, null, null);
+    }
+
+    /**
+     * Dựng lệnh FFmpeg re-encode với bộ mã hoá chỉ định và tùy chọn ghi cứng phụ đề (F23 FR-6).
+     */
+    List<String> buildCommandWithEncoder(
+            String inputSource,
+            File outputFile,
+            String startStr,
+            String endStr,
+            String encoder,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, null, subtitleFile, subtitleStyle);
     }
 
     List<String> buildCommandWithWatermark(String inputSource, File outputFile, String startStr, String endStr,
                                            String encoder, VideoWatermark.OverlaySpec watermarkSpec) {
-        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, watermarkSpec);
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, watermarkSpec, null, null);
     }
 
-    private List<String> buildEncodeCommand(String inputSource, File outputFile, String startStr, String endStr,
-                                            String encoder, VideoWatermark.OverlaySpec watermarkSpec) {
+    /**
+     * Dựng lệnh FFmpeg re-encode kèm watermark (F44) và tùy chọn ghi cứng phụ đề (F23) trong cùng một {@code -filter_complex}.
+     */
+    List<String> buildCommandWithWatermark(
+            String inputSource,
+            File outputFile,
+            String startStr,
+            String endStr,
+            String encoder,
+            VideoWatermark.OverlaySpec watermarkSpec,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, encoder, watermarkSpec, subtitleFile, subtitleStyle);
+    }
+
+    private List<String> buildEncodeCommand(
+            String inputSource,
+            File outputFile,
+            String startStr,
+            String endStr,
+            String encoder,
+            VideoWatermark.OverlaySpec watermarkSpec,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
         List<String> cmd = new ArrayList<>();
         cmd.add(videoProps.getFfmpegPath());
         cmd.add("-y");
@@ -100,8 +293,11 @@ public class VideoCutter {
         if (watermarkSpec != null) {
             cmd.add("-i");
             cmd.add(watermarkSpec.watermarkFile().toAbsolutePath().toString());
+        }
+        String filterComplex = buildVideoFilterComplex(watermarkSpec, subtitleFile, subtitleStyle);
+        if (filterComplex != null) {
             cmd.add("-filter_complex");
-            cmd.add(VideoWatermark.buildSingleOverlayFilter(watermarkSpec));
+            cmd.add(filterComplex);
             cmd.add("-map");
             cmd.add("[vout]");
             cmd.add("-map");
@@ -283,7 +479,22 @@ public class VideoCutter {
     }
 
     public CutResult cut(String inputPath, String outputPath, double start, double end, double totalDuration) {
-        return cutByPath(inputPath, outputPath, start, end, totalDuration, false);
+        return cutByPath(inputPath, outputPath, start, end, totalDuration, false, null, null);
+    }
+
+    /**
+     * Cắt video theo đường dẫn String kèm tùy chọn ghi cứng phụ đề (F23 FR-6).
+     */
+    public CutResult cut(
+            String inputPath,
+            String outputPath,
+            double start,
+            double end,
+            double totalDuration,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        return cutByPath(inputPath, outputPath, start, end, totalDuration, false, subtitleFile, subtitleStyle);
     }
 
     public CutResult cutWithWatermark(String inputPath, String outputPath, double start, double end) {
@@ -291,11 +502,34 @@ public class VideoCutter {
     }
 
     public CutResult cutWithWatermark(String inputPath, String outputPath, double start, double end, double totalDuration) {
-        return cutByPath(inputPath, outputPath, start, end, totalDuration, true);
+        return cutByPath(inputPath, outputPath, start, end, totalDuration, true, null, null);
     }
 
-    private CutResult cutByPath(String inputPath, String outputPath, double start, double end,
-                                double totalDuration, boolean applyWatermark) {
+    /**
+     * Cắt video theo đường dẫn String kèm watermark (F44) và tùy chọn ghi cứng phụ đề (F23 FR-6).
+     */
+    public CutResult cutWithWatermark(
+            String inputPath,
+            String outputPath,
+            double start,
+            double end,
+            double totalDuration,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        return cutByPath(inputPath, outputPath, start, end, totalDuration, true, subtitleFile, subtitleStyle);
+    }
+
+    private CutResult cutByPath(
+            String inputPath,
+            String outputPath,
+            double start,
+            double end,
+            double totalDuration,
+            boolean applyWatermark,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
         if (inputPath == null || inputPath.isBlank()) {
             return CutResult.failure("", outputPath != null ? outputPath : "", start, end, 0L,
                 ErrorCode.FILE_NOT_FOUND, "Đường dẫn tệp video nguồn không được để trống");
@@ -307,14 +541,17 @@ public class VideoCutter {
 
         String trimmedInput = inputPath.trim();
         File outFile = new File(outputPath);
+        boolean allowFastCopy = !applyWatermark && subtitleFile == null;
 
         if (isRemoteUrl(trimmedInput)) {
-            return executeFfmpegCut(trimmedInput, getRemoteDisplayName(trimmedInput), outFile,
-                start, end, totalDuration, true, !applyWatermark, applyWatermark);
+            return executeFfmpegCut(
+                trimmedInput, getRemoteDisplayName(trimmedInput), outFile,
+                start, end, totalDuration, true, allowFastCopy, applyWatermark, subtitleFile, subtitleStyle);
         }
 
-        return cutByFile(new File(trimmedInput), outFile, start, end, totalDuration,
-            true, !applyWatermark, applyWatermark);
+        return cutByFile(
+            new File(trimmedInput), outFile, start, end, totalDuration,
+            true, allowFastCopy, applyWatermark, subtitleFile, subtitleStyle);
     }
 
     /**
@@ -368,7 +605,22 @@ public class VideoCutter {
      * Cắt video chính xác kèm theo tổng thời lượng (totalDuration) để kẹp biên chính xác.
      */
     public CutResult cut(File inputFile, File outputFile, double start, double end, double totalDuration) {
-        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, true, false);
+        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, true, false, null, null);
+    }
+
+    /**
+     * Cắt video chính xác kèm tổng thời lượng và tùy chọn ghi cứng tệp phụ đề .srt/.ass (F23 FR-6).
+     */
+    public CutResult cut(
+            File inputFile,
+            File outputFile,
+            double start,
+            double end,
+            double totalDuration,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, subtitleFile == null, false, subtitleFile, subtitleStyle);
     }
 
     public CutResult cutWithWatermark(File inputFile, File outputFile, double start, double end) {
@@ -376,7 +628,22 @@ public class VideoCutter {
     }
 
     public CutResult cutWithWatermark(File inputFile, File outputFile, double start, double end, double totalDuration) {
-        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, false, true);
+        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, false, true, null, null);
+    }
+
+    /**
+     * Cắt video chính xác kèm watermark (F44) và tùy chọn ghi cứng tệp phụ đề .srt/.ass (F23 FR-6).
+     */
+    public CutResult cutWithWatermark(
+            File inputFile,
+            File outputFile,
+            double start,
+            double end,
+            double totalDuration,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        return cutByFile(inputFile, outputFile, start, end, totalDuration, true, false, true, subtitleFile, subtitleStyle);
     }
 
     /**
@@ -387,15 +654,25 @@ public class VideoCutter {
      * keyframe sẽ làm clip dài hơn lựa chọn (2 đoạn 4s ra 10,3s thay vì 8s).
      */
     public CutResult cutExact(File inputFile, File outputFile, double start, double end) {
-        return cutByFile(inputFile, outputFile, start, end, 0.0, false, false, false);
+        return cutByFile(inputFile, outputFile, start, end, 0.0, false, false, false, null, null);
     }
 
     public CutResult cutExactWithWatermark(File inputFile, File outputFile, double start, double end) {
-        return cutByFile(inputFile, outputFile, start, end, 0.0, false, false, true);
+        return cutByFile(inputFile, outputFile, start, end, 0.0, false, false, true, null, null);
     }
 
-    private CutResult cutByFile(File inputFile, File outputFile, double start, double end, double totalDuration,
-                                boolean applyPadding, boolean allowFastCopy, boolean applyWatermark) {
+    private CutResult cutByFile(
+            File inputFile,
+            File outputFile,
+            double start,
+            double end,
+            double totalDuration,
+            boolean applyPadding,
+            boolean allowFastCopy,
+            boolean applyWatermark,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
         String inputPathStr = inputFile != null ? inputFile.getAbsolutePath() : "";
         String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
         if (inputFile == null || !inputFile.exists() || !inputFile.isFile()) {
@@ -408,15 +685,29 @@ public class VideoCutter {
             return CutResult.failure(inputPathStr, outputPathStr, start, end, 0L,
                 ErrorCode.FILE_EMPTY, ErrorCode.FILE_EMPTY.getDescription());
         }
-        return executeFfmpegCut(inputFile.getAbsolutePath(), inputFile.getName(), outputFile,
-            start, end, totalDuration, applyPadding, allowFastCopy && !applyWatermark, applyWatermark);
+        return executeFfmpegCut(
+            inputFile.getAbsolutePath(), inputFile.getName(), outputFile,
+            start, end, totalDuration, applyPadding,
+            allowFastCopy && !applyWatermark && subtitleFile == null,
+            applyWatermark, subtitleFile, subtitleStyle);
     }
 
     /**
      * Thực thi lệnh cắt video bằng FFmpeg cho cả tệp cục bộ và URL phát trực tuyến từ xa.
      */
-    private CutResult executeFfmpegCut(String inputSource, String displayName, File outputFile, double start, double end, double totalDuration,
-                                       boolean applyPadding, boolean allowFastCopy, boolean applyWatermark) {
+    private CutResult executeFfmpegCut(
+            String inputSource,
+            String displayName,
+            File outputFile,
+            double start,
+            double end,
+            double totalDuration,
+            boolean applyPadding,
+            boolean allowFastCopy,
+            boolean applyWatermark,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
         long startTime = System.currentTimeMillis();
         String inputPathStr = inputSource != null ? inputSource : "";
         String outputPathStr = outputFile != null ? outputFile.getAbsolutePath() : "";
@@ -424,6 +715,15 @@ public class VideoCutter {
         if (outputFile == null) {
             return CutResult.failure(inputPathStr, "", start, end, 0L,
                 ErrorCode.UNKNOWN_ERROR, "Tệp đích không được null");
+        }
+
+        // F23 FR-6 & AC-6: ghi cứng phụ đề bắt buộc có libass và luôn re-encode (không stream-copy)
+        if (subtitleFile != null) {
+            if (!isSubtitlesFilterAvailable()) {
+                return CutResult.failure(inputPathStr, outputPathStr, start, end, 0L,
+                    ErrorCode.FFMPEG_NO_LIBASS, ErrorCode.FFMPEG_NO_LIBASS.getDescription());
+            }
+            allowFastCopy = false;
         }
 
         // 2. Kiểm tra mốc thời gian cắt thô
@@ -465,7 +765,7 @@ public class VideoCutter {
         //    vì stream-copy bám keyframe nên mốc cắt bị lệch (đo thực tế: chọn 2×4s ra 10,3s).
         double clipDurationSec = Math.max(0.0, paddedEnd - paddedStart);
         List<String> fastCommand = buildCommandFast(inputSource, outputFile, startStr, endStr);
-        if (allowFastCopy && !applyWatermark) {
+        if (allowFastCopy && !applyWatermark && subtitleFile == null) {
         log.info("Thử cắt siêu tốc bằng Stream Copy (-c copy) [{} -> {}]: thô=[{} -> {}], đệm thở=[{} -> {}]",
             displayName, outputFile.getName(), start, end, startStr, endStr);
         try {
@@ -513,8 +813,10 @@ public class VideoCutter {
         CutResult lastFailure = null;
         for (String encoder : encodersToTry) {
             List<String> command = applyWatermark
-                ? buildCommandWithWatermark(inputSource, outputFile, startStr, endStr, encoder, watermarkSpec)
-                : buildCommandWithEncoder(inputSource, outputFile, startStr, endStr, encoder);
+                ? buildCommandWithWatermark(
+                        inputSource, outputFile, startStr, endStr, encoder, watermarkSpec, subtitleFile, subtitleStyle)
+                : buildCommandWithEncoder(
+                        inputSource, outputFile, startStr, endStr, encoder, subtitleFile, subtitleStyle);
             long encodeStartedAt = System.currentTimeMillis();
 
             try {
@@ -600,7 +902,21 @@ public class VideoCutter {
      * Xây dựng danh sách tham số FFmpeg từ nguồn video String (cục bộ hoặc URL).
      */
     List<String> buildCommand(String inputSource, File outputFile, String startStr, String endStr) {
-        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, "libx264", null);
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, "libx264", null, null, null);
+    }
+
+    /**
+     * Xây dựng danh sách tham số FFmpeg re-encode (libx264), có thể gắn bộ lọc ghi cứng phụ đề (F23) qua {@code -filter_complex}.
+     */
+    List<String> buildCommand(
+            String inputSource,
+            File outputFile,
+            String startStr,
+            String endStr,
+            Path subtitleFile,
+            SubtitleStyle subtitleStyle
+    ) {
+        return buildEncodeCommand(inputSource, outputFile, startStr, endStr, "libx264", null, subtitleFile, subtitleStyle);
     }
 
     /**

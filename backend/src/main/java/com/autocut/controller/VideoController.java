@@ -26,6 +26,7 @@ import com.autocut.service.CutPointService;
 import com.autocut.service.PythonRuntime;
 import com.autocut.service.BatchVideoCutService;
 import com.autocut.service.SegmentPersistenceService;
+import com.autocut.service.SubtitleService;
 import com.autocut.dto.Models.CutPointsDTO;
 import com.autocut.dto.Models.CutPoint;
 import com.autocut.dto.Models.CutRequestDTO;
@@ -137,6 +138,9 @@ public class VideoController {
 
     /** F44 — kiểm tra gói cước (GUEST/FREE) có phải chèn logo watermark khi export MP4 không. */
     private com.autocut.plan.PlanService planService;
+
+    /** F23 — dịch vụ sinh phụ đề SRT/VTT (null trong test cũ, có sẵn trong production). */
+    private com.autocut.service.SubtitleService subtitleService;
 
     private boolean requiresWatermark(com.autocut.auth.AuthPrincipal principal) {
         return planService != null && planService.requiresWatermark(principal);
@@ -315,6 +319,12 @@ public class VideoController {
     @Autowired
     public void setPlanService(com.autocut.plan.PlanService planService) {
         this.planService = planService;
+    }
+
+    /** F23: dịch vụ sinh phụ đề cho tính năng ghi cứng & xuất kèm .srt khi render/cắt clip. */
+    @Autowired(required = false)
+    public void setSubtitleService(com.autocut.service.SubtitleService subtitleService) {
+        this.subtitleService = subtitleService;
     }
 
     @Autowired
@@ -708,6 +718,21 @@ public class VideoController {
         }
     }
 
+    /**
+     * Tạo bản gọn của TranscriptDTO (lược bỏ `words`) để ghi vào thư mục `transcripts/` theo F23 §6.4;
+     * bản đầy đủ kèm `words` được lưu trong `cache/` và bảng `transcripts.words_json` của DB.
+     */
+    public static TranscriptDTO stripWordsForCompactTranscript(TranscriptDTO transcriptDTO) {
+        if (transcriptDTO == null || transcriptDTO.sentences() == null) {
+            return transcriptDTO;
+        }
+        List<Sentence> compactSentences = transcriptDTO.sentences().stream()
+                .map(s -> s == null ? null : new Sentence(s.id(), s.start(), s.end(), s.text(), null))
+                .filter(Objects::nonNull)
+                .toList();
+        return new TranscriptDTO(transcriptDTO.video(), transcriptDTO.duration(), compactSentences);
+    }
+
     private void saveTranscriptToTranscripts(TranscriptDTO transcriptDTO, String videoName) {
         if (transcriptDTO == null) return;
         try {
@@ -717,10 +742,58 @@ public class VideoController {
             }
             String cleanStem = sanitizeStem(videoName);
             Path transcriptFile = transcriptsDir.resolve(cleanStem + "_transcript.json");
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(transcriptFile.toFile(), transcriptDTO);
+            TranscriptDTO compact = stripWordsForCompactTranscript(transcriptDTO);
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(transcriptFile.toFile(), compact);
             log.info("Đã xuất duy nhất 1 file transcript vào transcripts: {}", transcriptFile.toAbsolutePath());
         } catch (Exception ex) {
             log.warn("Lỗi khi lưu file transcript vào transcripts: {}", ex.getMessage());
+        }
+    }
+
+    private boolean canEditVideo(com.autocut.auth.AuthPrincipal principal, VideoEntity video) {
+        if (video == null) {
+            return false;
+        }
+        if (accessService == null || principal == null) {
+            return true;
+        }
+        return accessService.effectivePermissions(principal, video).contains(com.autocut.auth.Permission.EDIT);
+    }
+
+    /**
+     * F23 FR-1: đồng bộ transcript kèm `words_json` vào bảng `transcripts` trong DB sau khi phân tích AI,
+     * chỉ ghi khi người gọi có quyền EDIT trên video khớp để giữ vững phân lập F02.
+     */
+    private void persistAnalyzedTranscriptToDb(
+            com.autocut.auth.AuthPrincipal principal,
+            Long requestedVideoId,
+            String hash,
+            String videoName,
+            TranscriptDTO transcriptDTO
+    ) {
+        if (segmentPersistenceService == null || transcriptDTO == null
+                || transcriptDTO.sentences() == null || transcriptDTO.sentences().isEmpty()) {
+            return;
+        }
+        try {
+            Optional<VideoEntity> matched = Optional.empty();
+            if (requestedVideoId != null && videoRepository != null) {
+                matched = videoRepository.findById(requestedVideoId);
+            } else if (principal != null && accessService != null) {
+                matched = findAccessibleVideoByMetadata(principal, hash, videoName);
+            } else {
+                if (hash != null && !hash.isBlank()) {
+                    matched = segmentPersistenceService.findVideo(hash);
+                }
+                if (matched.isEmpty() && videoName != null && !videoName.isBlank()) {
+                    matched = segmentPersistenceService.findVideo(videoName);
+                }
+            }
+            if (matched.isPresent() && canEditVideo(principal, matched.get())) {
+                segmentPersistenceService.saveTranscriptToDatabase(matched.get().getId(), transcriptDTO);
+            }
+        } catch (Exception dbEx) {
+            log.warn("Không thể đồng bộ transcript (words_json) vào Database: {}", dbEx.getMessage());
         }
     }
 
@@ -1042,9 +1115,12 @@ public class VideoController {
             }
         }
 
+        Long requestedVideoId = parseOptionalVideoId(request.get("videoId"));
         java.util.concurrent.atomic.AtomicBoolean progressFinalized = new java.util.concurrent.atomic.AtomicBoolean(false);
         try {
             return executeAnalyzePipeline(
+                    principal,
+                    requestedVideoId,
                     videoName,
                     lessonName,
                     hash,
@@ -1087,6 +1163,8 @@ public class VideoController {
     }
 
     private ResponseEntity<?> executeAnalyzePipeline(
+            com.autocut.auth.AuthPrincipal principal,
+            Long requestedVideoId,
             String videoName,
             String lessonName,
             String hash,
@@ -1206,7 +1284,7 @@ public class VideoController {
                 if (!hash.isBlank() && transcriptDTO != null) {
                     cacheService.saveTranscriptCache(hash, transcriptDTO);
                 }
-                saveTranscriptToTranscripts(transcriptDTO, videoName);
+                persistAnalyzedTranscriptToDb(principal, requestedVideoId, hash, videoName, transcriptDTO);
                 saveSegmentsToSegmentsFolder(segmentsDTO, lessonName, videoName);
 
                 // B3 & B6 (Thẻ 3.2): Tính điểm cắt âm học cut_points.json và căn chỉnh ranh giới Boundary Snapping
@@ -1433,6 +1511,7 @@ public class VideoController {
 
                         saveSegmentsToSegmentsFolder(segsDto, lessonName, videoName);
                         saveTranscriptToTranscripts(normalizedDto, videoName);
+                        persistAnalyzedTranscriptToDb(principal, requestedVideoId, hash, videoName, normalizedDto);
 
                         finalizeAnalyzeProgress(
                                 activeProgressId,
@@ -1663,9 +1742,10 @@ public class VideoController {
                 log.warn("Không thể đồng bộ dự án lên Cloudflare R2: {}", r2Ex.getMessage());
             }
 
-            // 4. Đồng bộ lưu vào Database Neon Postgres (Thẻ 3.4) nếu tìm thấy VideoEntity
+            // 4. Đồng bộ lưu segments và transcript (F23 FR-1 & FR-5) vào Database Neon Postgres nếu tìm thấy VideoEntity
             int dbTopicsCount = 0;
-            if (segmentPersistenceService != null && segmentsData != null) {
+            Object transcriptPayload = payload.get("transcript");
+            if (segmentPersistenceService != null && (segmentsData != null || transcriptPayload != null)) {
                 try {
                     Optional<VideoEntity> matchedVideo = targetVideo != null ? Optional.of(targetVideo) : Optional.empty();
                     if (matchedVideo.isEmpty()) {
@@ -1676,15 +1756,25 @@ public class VideoController {
                         matchedVideo = segmentPersistenceService.findVideo(safeLesson);
                     }
                     if (matchedVideo.isPresent()) {
-                        List<Segment> segs = objectMapper.convertValue(
-                            segmentsData,
-                            objectMapper.getTypeFactory().constructCollectionType(List.class, Segment.class)
-                        );
-                        dbTopicsCount = segmentPersistenceService.saveSegmentsToDatabase(matchedVideo.get().getId(), segs);
-                        log.info("Đã đồng bộ {} chủ đề vào Database Neon Postgres cho video id={}", dbTopicsCount, matchedVideo.get().getId());
+                        if (segmentsData != null) {
+                            List<Segment> segs = objectMapper.convertValue(
+                                segmentsData,
+                                objectMapper.getTypeFactory().constructCollectionType(List.class, Segment.class)
+                            );
+                            dbTopicsCount = segmentPersistenceService.saveSegmentsToDatabase(matchedVideo.get().getId(), segs);
+                            log.info("Đã đồng bộ {} chủ đề vào Database Neon Postgres cho video id={}", dbTopicsCount, matchedVideo.get().getId());
+                        }
+                        if (transcriptPayload != null && canEditVideo(principal, matchedVideo.get())) {
+                            TranscriptDTO savedTr = objectMapper.convertValue(transcriptPayload, TranscriptDTO.class);
+                            if (savedTr != null && savedTr.sentences() != null && !savedTr.sentences().isEmpty()) {
+                                int savedSents = segmentPersistenceService.saveTranscriptToDatabase(matchedVideo.get().getId(), savedTr);
+                                log.info("Đã đồng bộ {} câu transcript (kèm words_json) vào Database cho video id={}",
+                                        savedSents, matchedVideo.get().getId());
+                            }
+                        }
                     }
                 } catch (Exception dbEx) {
-                    log.warn("Không thể đồng bộ segments vào Database Neon: {}", dbEx.getMessage());
+                    log.warn("Không thể đồng bộ segments/transcript vào Database Neon: {}", dbEx.getMessage());
                 }
             }
 
@@ -2097,25 +2187,154 @@ public class VideoController {
             @RequestBody Map<String, Object> payload,
             @RequestParam(value = "async", defaultValue = "false") boolean async) {
         requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
-        // F02 FR-7: chốt khoá thư mục ngay tại request thread. Truyền chuỗi đã
-        // suy ra vào closure thay vì đọc lại SecurityContext trong luồng async —
+        // F02 FR-7: xác thực & chốt khoá thư mục trước mọi kiểm tra năng lực máy chủ (chống dò libass khi chưa đăng nhập).
+        // Truyền chuỗi đã suy ra vào closure thay vì đọc lại SecurityContext trong luồng async —
         // luồng nền không mang SecurityContext nên sẽ ném hoặc rơi về "admin".
         final String ownerKey = ownerFolderKey(principal);
         final boolean watermark = requiresWatermark(principal);
-        if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey, watermark));
+        // F02 & F23 §6.2: nếu payload chỉ định videoId (dạng số hoặc chuỗi số), kiểm quyền EDIT ngay trên request thread
+        Long verifiedVideoId = parseOptionalVideoId(payload.get("videoId"));
+        if (verifiedVideoId != null && accessService != null) {
+            accessService.require(principal, verifiedVideoId, com.autocut.auth.Permission.EDIT);
         }
-        return executeRenderSegments(payload, ownerKey, watermark);
+        // F23 AC-6: kiểm tra hỗ trợ libass ngay trên request thread để trả 422 FFMPEG_NO_LIBASS tức thì
+        if (isTruthyFlag(payload.get("burnSubtitles")) && !videoCutter.isSubtitlesFilterAvailable()) {
+            throw new com.autocut.subtitle.SubtitleException(
+                    HttpStatus.UNPROCESSABLE_ENTITY,
+                    "FFMPEG_NO_LIBASS",
+                    "FFmpeg trên máy chủ chưa hỗ trợ libass (bộ lọc subtitles) nên không thể ghi cứng phụ đề. Bạn vẫn có thể xuất phụ đề mềm (.srt).");
+        }
+        final Long allowedVideoId = verifiedVideoId;
+        final com.autocut.auth.AuthPrincipal caller = principal;
+        if (async || isAsyncPayload(payload)) {
+            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey, caller, allowedVideoId, watermark));
+        }
+        return executeRenderSegments(payload, ownerKey, caller, allowedVideoId, watermark);
     }
 
-    private ResponseEntity<?> executeRenderSegments(Map<String, Object> payload, String ownerKey, boolean watermark) {
+    private static boolean isTruthyFlag(Object val) {
+        if (val instanceof Boolean b) return b;
+        return val != null && "true".equalsIgnoreCase(String.valueOf(val).trim());
+    }
+
+    private static Long parseOptionalVideoId(Object rawVidId) {
+        if (rawVidId == null) {
+            return null;
+        }
+        if (rawVidId instanceof Number n) {
+            return n.longValue();
+        }
+        if (rawVidId instanceof String s) {
+            String trimmed = s.trim();
+            if (trimmed.isEmpty()) {
+                return null;
+            }
+            try {
+                return Long.parseLong(trimmed);
+            } catch (NumberFormatException ex) {
+                throw new com.autocut.subtitle.SubtitleException(
+                        HttpStatus.BAD_REQUEST, "INVALID_VIDEO_ID", "Mã video không hợp lệ.");
+            }
+        }
+        throw new com.autocut.subtitle.SubtitleException(
+                HttpStatus.BAD_REQUEST, "INVALID_VIDEO_ID", "Mã video không hợp lệ.");
+    }
+
+    private Optional<VideoEntity> findAccessibleVideoByMetadata(
+            com.autocut.auth.AuthPrincipal principal,
+            String videoHash,
+            String videoName
+    ) {
+        if (videoRepository == null || accessService == null || principal == null) {
+            return Optional.empty();
+        }
+        if (videoHash != null && !videoHash.isBlank()) {
+            List<VideoEntity> byHash = videoRepository.findAllBySha256Hash(videoHash);
+            if (!byHash.isEmpty()) {
+                return byHash.stream()
+                        .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.EDIT))
+                        .findFirst();
+            }
+        }
+        if (videoName != null && !videoName.isBlank()) {
+            return videoRepository.findAllByFileName(videoName).stream()
+                    .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.EDIT))
+                    .findFirst();
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isAdminPrincipal(com.autocut.auth.AuthPrincipal principal) {
+        return principal != null && "ADMIN".equalsIgnoreCase(principal.role());
+    }
+
+    private List<Sentence> extractRenderSubtitleSentences(
+            Map<String, Object> payload,
+            String videoHash,
+            String videoName,
+            com.autocut.auth.AuthPrincipal principal,
+            Long verifiedVideoId,
+            boolean allowInlinePayloadTranscript
+    ) {
+        if (allowInlinePayloadTranscript && payload != null) {
+            Object rawTranscript = payload.get("transcript");
+            if (rawTranscript != null) {
+                try {
+                    TranscriptDTO parsed = objectMapper.convertValue(rawTranscript, TranscriptDTO.class);
+                    if (parsed != null && parsed.sentences() != null && !parsed.sentences().isEmpty()) {
+                        return parsed.sentences();
+                    }
+                } catch (Exception ex) {
+                    log.debug("Không parse được transcript trong payload render: {}", ex.getMessage());
+                }
+            }
+        }
+        if (subtitleService == null) {
+            return List.of();
+        }
+        Optional<VideoEntity> accessibleVideo = (verifiedVideoId == null)
+                ? findAccessibleVideoByMetadata(principal, videoHash, videoName)
+                : Optional.empty();
+        Long effectiveVideoId = verifiedVideoId != null
+                ? verifiedVideoId
+                : accessibleVideo.map(VideoEntity::getId).orElse(null);
+        if (effectiveVideoId != null) {
+            TranscriptDTO dbTr = subtitleService.loadTranscriptForVideoId(effectiveVideoId);
+            if (dbTr != null && dbTr.sentences() != null && !dbTr.sentences().isEmpty()) {
+                return dbTr.sentences();
+            }
+        }
+        boolean canReadDisk = accessService == null
+                || principal == null
+                || verifiedVideoId != null
+                || isAdminPrincipal(principal)
+                || accessibleVideo.isPresent();
+        if (!canReadDisk) {
+            return List.of();
+        }
+        TranscriptDTO diskTr = subtitleService.loadTranscriptFromDisk(videoHash, videoName);
+        return (diskTr != null && diskTr.sentences() != null) ? diskTr.sentences() : List.of();
+    }
+
+    private ResponseEntity<?> executeRenderSegments(
+            Map<String, Object> payload,
+            String ownerKey,
+            com.autocut.auth.AuthPrincipal principal,
+            Long verifiedVideoId,
+            boolean watermark
+    ) {
         String lesson = (String) payload.getOrDefault("lesson", "Bai05_VongLap");
         String videoName = (String) payload.getOrDefault("video", "vibe_short.mp4");
         String defaultVideoHash = payload.get("videoHash") != null ? String.valueOf(payload.get("videoHash")).trim() : "";
         String defaultVideoUrl = payload.get("videoUrl") != null ? String.valueOf(payload.get("videoUrl")).trim() : "";
+        boolean burnSubtitles = isTruthyFlag(payload.get("burnSubtitles"));
+        boolean exportSoftSubtitles = isTruthyFlag(payload.get("exportSoftSubtitles"));
+        com.autocut.subtitle.SubtitleStyle subtitleStyle = com.autocut.subtitle.SubtitleStyle.parse(
+                payload.get("subtitleStyle") != null ? String.valueOf(payload.get("subtitleStyle")) : "default");
         List<?> rawSegments = (List<?>) payload.getOrDefault("segments", List.of());
         String user = ownerKey;
-        log.info("Tiếp nhận yêu cầu cắt video: user={}, lesson={}, video={}, số phân đoạn={}", user, lesson, videoName, rawSegments.size());
+        log.info("Tiếp nhận yêu cầu cắt video: user={}, lesson={}, video={}, số phân đoạn={}, burnSubtitles={}, exportSoftSubtitles={}",
+                user, lesson, videoName, rawSegments.size(), burnSubtitles, exportSoftSubtitles);
 
         // F04: chặn path traversal (/, \, ..) trong lesson; đồng thời chuẩn hoá ký tự đặc biệt Windows (:, *, ?...)
         // để tiêu đề video thực tế không bị từ chối 400 oan.
@@ -2140,6 +2359,19 @@ public class VideoController {
             if (!Files.exists(outputDir)) {
                 Files.createDirectories(outputDir);
             }
+
+            List<Sentence> subtitleSentences = (burnSubtitles || exportSoftSubtitles)
+                    ? extractRenderSubtitleSentences(payload, defaultVideoHash, videoName, principal, verifiedVideoId, true)
+                    : List.of();
+            com.autocut.subtitle.CueBuildResult prebuiltCues = !subtitleSentences.isEmpty()
+                    ? com.autocut.subtitle.CueBuilder.build(subtitleSentences)
+                    : null;
+            String primarySourceKey = defaultVideoHash + "|" + videoName;
+            Map<String, com.autocut.subtitle.CueBuildResult> cuesBySource = new HashMap<>();
+            cuesBySource.put(primarySourceKey, prebuiltCues);
+            // Bộ đếm dùng chung giữa các luồng cắt song song nên phải nguyên tử.
+            java.util.concurrent.atomic.AtomicInteger totalFastCues =
+                    new java.util.concurrent.atomic.AtomicInteger();
 
             List<Map<String, Object>> renderedFiles = new ArrayList<>();
 
@@ -2173,6 +2405,24 @@ public class VideoController {
                     String segVideoName = firstNonBlankString(segMap.get("videoName"), videoName);
                     String segVideoHash = firstNonBlankString(segMap.get("videoHash"), defaultVideoHash);
                     String segVideoUrl = firstNonBlankString(segMap.get("videoUrl"), defaultVideoUrl);
+
+                    // F23: dựng cue của RIÊNG nguồn phân đoạn này, một lần cho cả phân đoạn
+                    // (mọi part của cùng phân đoạn dùng chung nguồn nên dùng chung cue).
+                    com.autocut.subtitle.CueBuildResult segCues = null;
+                    if (burnSubtitles || exportSoftSubtitles) {
+                        String segSourceKey = segVideoHash + "|" + segVideoName;
+                        if (cuesBySource.containsKey(segSourceKey)) {
+                            segCues = cuesBySource.get(segSourceKey);
+                        } else {
+                            List<Sentence> segSentences = extractRenderSubtitleSentences(
+                                    null, segVideoHash, segVideoName, principal, null, false);
+                            segCues = !segSentences.isEmpty()
+                                    ? com.autocut.subtitle.CueBuilder.build(segSentences)
+                                    : null;
+                            cuesBySource.put(segSourceKey, segCues);
+                        }
+                    }
+
                     String segSourcePath = resolveMergeVideoSource(segVideoName, segVideoHash, segVideoUrl);
                     if (segSourcePath == null || segSourcePath.isBlank()) {
                         return ResponseEntity.badRequest().body(Map.of(
@@ -2202,7 +2452,8 @@ public class VideoController {
                             double end = pMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
 
                             File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                            clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end));
+                            clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end,
+                                    segCues, burnSubtitles, exportSoftSubtitles, subtitleStyle, watermark));
                         }
                     } else {
                         String slug = segMap.get("slug") != null ? String.valueOf(segMap.get("slug")) : "clip";
@@ -2212,7 +2463,8 @@ public class VideoController {
                                 "clip_" + (clips.size() + 1) + ".mp4");
 
                         File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                        clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end));
+                        clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end,
+                                segCues, burnSubtitles, exportSoftSubtitles, subtitleStyle, watermark));
                     }
                 }
 
@@ -2222,13 +2474,13 @@ public class VideoController {
                 if (renderCutPool == null || clips.size() <= 1) {
                     // Test dựng controller bằng tay không có pool → chạy tuần tự.
                     for (RenderClip clip : clips) {
-                        cutRenderClip(clip, clips.size(), done, cutError, watermark);
+                        cutRenderClip(clip, clips.size(), done, cutError, totalFastCues);
                     }
                 } else {
                     List<java.util.concurrent.Future<?>> futures = new ArrayList<>(clips.size());
                     for (RenderClip clip : clips) {
                         futures.add(renderCutPool.submit(
-                                () -> cutRenderClip(clip, clips.size(), done, cutError, watermark)));
+                                () -> cutRenderClip(clip, clips.size(), done, cutError, totalFastCues)));
                     }
                     // Chờ hết rồi mới trả lời: nếu bỏ qua, controller trả response khi
                     // clip còn đang cắt và người dùng nhận danh sách thiếu file.
@@ -2301,6 +2553,12 @@ public class VideoController {
             if (combinedFilePath != null) {
                 respMap.put("combinedFile", combinedFilePath);
             }
+            if (totalFastCues.get() > 0) {
+                respMap.put("warnings", List.of(Map.of(
+                        "code", "SUBTITLE_FAST_CUES",
+                        "message", "Có " + totalFastCues.get() + " dòng phụ đề vượt 20 ký tự/giây"
+                )));
+            }
 
             return ResponseEntity.ok(respMap);
         } catch (PathOutsideRootException e) {
@@ -2315,6 +2573,107 @@ public class VideoController {
                 "error", e.getMessage() != null ? e.getMessage() : "Lỗi máy chủ khi cắt video"
             ));
         }
+    }
+
+    private Map<String, Object> cutSingleRenderClip(
+            String segSourcePath,
+            File outFile,
+            String relFile,
+            double start,
+            double end,
+            com.autocut.subtitle.CueBuildResult prebuiltCues,
+            boolean burnSubtitles,
+            boolean exportSoftSubtitles,
+            com.autocut.subtitle.SubtitleStyle subtitleStyle,
+            boolean watermark,
+            int[] fastCueAccumulator,
+            String[] errorAccumulator
+    ) throws IOException {
+        Path outPath = outFile.toPath();
+        if (outPath.getParent() != null) {
+            Files.createDirectories(outPath.getParent());
+        }
+
+        Path softSrtPath = null;
+        String softRelFile = null;
+        Path tempBurnSrt = null;
+        Path burnSrtPath = null;
+
+        try {
+            if ((burnSubtitles || exportSoftSubtitles) && prebuiltCues != null && !prebuiltCues.cues().isEmpty()) {
+                double videoDur = videoCutter.getOrProbeDuration(segSourcePath);
+                double[] padded = videoCutter.calculatePaddedRange(start, end, videoDur);
+                List<com.autocut.subtitle.SubtitleCue> clipped = com.autocut.subtitle.CueBuilder.clipCues(
+                        prebuiltCues.cues(), padded[0], padded[1], 0.0);
+                int fastCount = (int) clipped.stream().filter(com.autocut.subtitle.SubtitleCue::fast).count();
+                fastCueAccumulator[0] = fastCount;
+                String srtContent = com.autocut.subtitle.CueBuilder.toSrt(clipped);
+                if (!srtContent.isBlank()) {
+                    String srtName = SubtitleService.replaceExtensionWithSrt(outPath.getFileName().toString());
+                    if (exportSoftSubtitles) {
+                        softRelFile = SubtitleService.replaceExtensionWithSrt(relFile);
+                        softSrtPath = outPath.resolveSibling(srtName);
+                        Files.writeString(softSrtPath, srtContent, StandardCharsets.UTF_8);
+                        if (burnSubtitles) {
+                            burnSrtPath = softSrtPath;
+                        }
+                    } else if (burnSubtitles) {
+                        tempBurnSrt = outPath.resolveSibling(".burn_" + srtName);
+                        Files.writeString(tempBurnSrt, srtContent, StandardCharsets.UTF_8);
+                        burnSrtPath = tempBurnSrt;
+                    }
+                }
+            }
+
+            CutResult cutResult;
+            if (burnSrtPath != null) {
+                cutResult = watermark
+                        ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end, 0.0, burnSrtPath, subtitleStyle)
+                        : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end, 0.0, burnSrtPath, subtitleStyle);
+            } else {
+                cutResult = watermark
+                        ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end)
+                        : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
+            }
+            if (!cutResult.success()) {
+                errorAccumulator[0] = cutResult.errorMessage();
+                return null;
+            }
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("file", relFile);
+            item.put("sizeBytes", cutResult.outputSizeBytes());
+            item.put("executionMs", cutResult.executionTimeMs());
+            item.put("path", outFile.getAbsolutePath());
+            if (softSrtPath != null && Files.isRegularFile(softSrtPath)) {
+                item.put("subtitleFile", softRelFile);
+                item.put("subtitlePath", softSrtPath.toAbsolutePath().toString());
+            }
+            return item;
+        } finally {
+            if (tempBurnSrt != null) {
+                try {
+                    Files.deleteIfExists(tempBurnSrt);
+                } catch (IOException ex) {
+                    log.debug("Không xoá được tệp phụ đề tạm {}: {}", tempBurnSrt.getFileName(), ex.getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * F02 FR-7 + F23: giải mã đường dẫn tệp kẹp chặt trong thư mục của chính người gọi.
+     * Frontend (normalizeClipPath) thường gửi dạng tương đối "users/<ownerKey>/<lesson>/<file>";
+     * chỉ lược bỏ đúng tiền tố "users/<ownerKey>/" của CHÍNH người gọi, mọi đường dẫn sang user khác đều bị kẹp/chặn.
+     */
+    private static Path resolveWithinUserScope(Path userScope, String ownerKey, String rawPath) {
+        if (rawPath != null && ownerKey != null && !ownerKey.isBlank()) {
+            String normalized = rawPath.trim().replace('\\', '/');
+            String ownPrefix = "users/" + ownerKey + "/";
+            if (normalized.startsWith(ownPrefix)) {
+                return SafePaths.resolveWithin(userScope, normalized.substring(ownPrefix.length()));
+            }
+        }
+        return SafePaths.resolveWithin(userScope, rawPath);
     }
 
     private static boolean isInvalidLessonParam(String lesson) {
@@ -2360,18 +2719,50 @@ public class VideoController {
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody CutRequestDTO request) {
         requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
+        // F02 FR-7: xác thực người gọi trước khi kiểm quyền/libass
+        String ownerKey = ownerFolderKey(principal);
+        if (request != null && request.videoId() != null && accessService != null) {
+            // F23 §6.2: cắt video / ghi phụ đề yêu cầu quyền EDIT (người lạ -> 404 AD-2, VIEWER/REVIEWER -> 403)
+            accessService.require(principal, request.videoId(), com.autocut.auth.Permission.EDIT);
+        } else if (request != null
+                && (request.isBurnSubtitles() || request.isExportSoftSubtitles())
+                && accessService != null && principal != null && !isAdminPrincipal(principal)) {
+            // F02: không cho phép người dùng thường bỏ trống videoId để đọc lậu transcript dùng chung theo tên file
+            Long matchedId = findAccessibleVideoByMetadata(principal, null, request.videoName())
+                    .filter(v -> canEditVideo(principal, v))
+                    .map(VideoEntity::getId)
+                    .orElse(null);
+            if (matchedId == null) {
+                throw new com.autocut.subtitle.SubtitleException(
+                        HttpStatus.NOT_FOUND,
+                        "TRANSCRIPT_NOT_FOUND",
+                        "Không tìm thấy video thuộc quyền chỉnh sửa để xuất phụ đề.");
+            }
+            request = new CutRequestDTO(
+                    request.user(), request.lesson(), request.videoName(), request.totalDuration(),
+                    request.segments(), matchedId, request.burnSubtitles(),
+                    request.subtitleStyle(), request.exportSoftSubtitles());
+        }
+        if (request != null && request.isBurnSubtitles() && !videoCutter.isSubtitlesFilterAvailable()) {
+            throw new com.autocut.subtitle.SubtitleException(
+                    HttpStatus.UNPROCESSABLE_ENTITY,
+                    "FFMPEG_NO_LIBASS",
+                    "FFmpeg trên máy chủ chưa hỗ trợ libass (bộ lọc subtitles) nên không thể ghi cứng phụ đề. Bạn vẫn có thể xuất phụ đề mềm (.srt).");
+        }
         try {
             // F02 FR-7: thư mục output/users/<khoá> lấy từ JWT, không từ body.
             boolean watermark = requiresWatermark(principal);
             CutJobResponse response = watermark
-                    ? batchVideoCutService.submitCutJob(request, ownerFolderKey(principal), true)
-                    : batchVideoCutService.submitCutJob(request, ownerFolderKey(principal));
+                    ? batchVideoCutService.submitCutJob(request, ownerKey, true)
+                    : batchVideoCutService.submitCutJob(request, ownerKey);
             // F08: cắt clip là thao tác tốn tài nguyên, phải có dấu vết ai khởi tạo.
             audit(principal, com.autocut.audit.AuditAction.CUT_JOB_STARTED, "JOB", response.jobId(),
                     java.util.Map.of(
                             "lesson", String.valueOf(request.lesson()),
                             "segments", request.segments() == null ? 0 : request.segments().size()));
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+        } catch (com.autocut.subtitle.SubtitleException e) {
+            throw e;
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (Exception e) {
@@ -2550,12 +2941,13 @@ public class VideoController {
             return null;
         }
 
+        String contentType = resolveDownloadContentType(fileName);
         if (partial) {
             end = Math.min(end, length - 1);
             long contentLength = end - start + 1;
 
             response.setStatus(HttpStatus.PARTIAL_CONTENT.value());
-            response.setContentType("video/mp4");
+            response.setContentType(contentType);
             response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
             response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + length);
             response.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition);
@@ -2583,7 +2975,7 @@ public class VideoController {
         }
 
         response.setStatus(HttpStatus.OK.value());
-        response.setContentType("video/mp4");
+        response.setContentType(contentType);
         response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
         response.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition);
         response.setContentLengthLong(length);
@@ -2594,6 +2986,20 @@ public class VideoController {
             log.warn("Lỗi khi gửi tệp {}: {}", fileName, e.getMessage());
         }
         return null;
+    }
+
+    private static String resolveDownloadContentType(String fileName) {
+        if (fileName == null) {
+            return "video/mp4";
+        }
+        String lower = fileName.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".srt")) {
+            return com.autocut.service.SubtitleService.CONTENT_TYPE_SRT;
+        }
+        if (lower.endsWith(".vtt")) {
+            return com.autocut.service.SubtitleService.CONTENT_TYPE_VTT;
+        }
+        return "video/mp4";
     }
 
     /**
@@ -2638,10 +3044,21 @@ public class VideoController {
 
             if (paths != null && !paths.isEmpty()) {
                 List<Path> selectedFiles = new ArrayList<>();
+                Set<Path> seenPaths = new LinkedHashSet<>();
                 for (String rawPath : paths) {
                     Path resolved = resolveOwnedOutputPath(root, safeUser, rawPath, true);
                     if (Files.isRegularFile(resolved) && hasAllowedClipExtension(resolved)) {
-                        selectedFiles.add(resolved);
+                        if (seenPaths.add(resolved)) {
+                            selectedFiles.add(resolved);
+                        }
+                        // F23 FR-8: tự động đóng gói tệp phụ đề mềm .srt cạnh .mp4 vào ZIP nếu tồn tại
+                        String fName = resolved.getFileName().toString();
+                        if (fName.toLowerCase(java.util.Locale.ROOT).endsWith(".mp4")) {
+                            Path siblingSrt = resolved.resolveSibling(SubtitleService.replaceExtensionWithSrt(fName));
+                            if (Files.isRegularFile(siblingSrt) && seenPaths.add(siblingSrt)) {
+                                selectedFiles.add(siblingSrt);
+                            }
+                        }
                     }
                 }
                 if (selectedFiles.isEmpty()) {
@@ -3146,8 +3563,20 @@ public class VideoController {
         return fallback != null ? fallback : "";
     }
 
-    /** Một clip cần cắt trong một lần render — tách ra để cắt song song được. */
-    private record RenderClip(int index, String relFile, File outFile, String source, double start, double end) {
+    /**
+     * Một clip cần cắt trong một lần render — tách ra để cắt song song được.
+     *
+     * <p>Mang theo cả thông tin phụ đề (F23): cue đã dựng sẵn cho nguồn của phân đoạn,
+     * cờ ghi cứng/xuất .srt, kiểu chữ và cờ watermark. Trước đây nhánh phụ đề cắt ngay
+     * trong vòng lặp nên không có chỗ chứa các thông tin này; gom vào record để luồng
+     * cắt song song vẫn ghi cứng phụ đề và ép watermark như luồng tuần tự.
+     */
+    private record RenderClip(int index, String relFile, File outFile, String source,
+                              double start, double end,
+                              com.autocut.subtitle.CueBuildResult cues,
+                              boolean burnSubtitles, boolean exportSoftSubtitles,
+                              com.autocut.subtitle.SubtitleStyle subtitleStyle,
+                              boolean watermark) {
     }
 
     /**
@@ -3159,26 +3588,27 @@ public class VideoController {
     private void cutRenderClip(RenderClip clip, int total,
                                Map<Integer, Map<String, Object>> done,
                                java.util.concurrent.atomic.AtomicReference<String> lastError,
-                               boolean watermark) {
+                               java.util.concurrent.atomic.AtomicInteger fastCueCounter) {
         try {
             log.info("Đang cắt clip {}/{}: {} [{} -> {}]",
                     clip.index() + 1, total, clip.relFile(), clip.start(), clip.end());
-            CutResult cutResult = watermark
-                    ? videoCutter.cutWithWatermark(clip.source(), clip.outFile().getAbsolutePath(),
-                            clip.start(), clip.end())
-                    : videoCutter.cut(clip.source(), clip.outFile().getAbsolutePath(),
-                            clip.start(), clip.end());
 
-            if (cutResult.success()) {
-                done.put(clip.index(), Map.of(
-                        "file", clip.relFile(),
-                        "sizeBytes", cutResult.outputSizeBytes(),
-                        "executionMs", cutResult.executionTimeMs(),
-                        "path", clip.outFile().getAbsolutePath()
-                ));
+            // Dùng chung một đường cắt với luồng tuần tự: ghi cứng phụ đề, xuất .srt và
+            // ép watermark nằm trong cutSingleRenderClip, nên luồng song song không thể
+            // lệch hành vi so với luồng đơn.
+            int[] fastAcc = new int[1];
+            String[] errorAcc = new String[1];
+            Map<String, Object> item = cutSingleRenderClip(
+                    clip.source(), clip.outFile(), clip.relFile(), clip.start(), clip.end(),
+                    clip.cues(), clip.burnSubtitles(), clip.exportSoftSubtitles(),
+                    clip.subtitleStyle(), clip.watermark(), fastAcc, errorAcc);
+            fastCueCounter.addAndGet(fastAcc[0]);
+
+            if (item != null) {
+                done.put(clip.index(), item);
             } else {
-                lastError.compareAndSet(null, cutResult.errorMessage());
-                log.warn("Cắt clip {} thất bại: {}", clip.relFile(), cutResult.errorMessage());
+                lastError.compareAndSet(null, errorAcc[0]);
+                log.warn("Cắt clip {} thất bại: {}", clip.relFile(), errorAcc[0]);
             }
         } catch (Exception e) {
             lastError.compareAndSet(null, "Cắt clip " + clip.relFile() + " thất bại: " + e.getMessage());
