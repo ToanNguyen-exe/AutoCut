@@ -213,6 +213,18 @@ export function togglePermissionKey<T extends string>(
   return [...list, key];
 }
 
+export function arePermissionSetsEqual(
+  a: readonly string[],
+  b: readonly string[]
+): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) {
+    return false;
+  }
+  return Array.from(setA).every((item) => setB.has(item));
+}
+
 function resolveUserPermissions(
   user?: Pick<User, "role" | "permissions"> | null
 ): RolePermissions | null {

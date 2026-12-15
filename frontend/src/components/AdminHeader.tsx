@@ -11,25 +11,50 @@ import {
   ArrowLeft,
   ChevronDown,
   KeyRound,
+  LayoutGrid,
   LogOut,
+  Menu,
   RefreshCw,
   Scissors,
+  Shield,
   ShieldCheck,
-  SlidersHorizontal,
   User as UserIcon,
   Users,
+  X,
 } from "lucide-react";
 
-export type AdminSection = "users" | "roles" | "ai-keys";
+export type AdminSection = "users" | "roles" | "features" | "ai-keys";
 
 export const ADMIN_SECTION_ITEMS: Array<{
   id: AdminSection;
   label: string;
   shortLabel: string;
+  description: string;
 }> = [
-  { id: "users", label: "Quản lý người dùng", shortLabel: "Người dùng" },
-  { id: "roles", label: "Role & Phân quyền", shortLabel: "Role & Quyền" },
-  { id: "ai-keys", label: "Thiết lập Key API AI", shortLabel: "Key API AI" },
+  {
+    id: "users",
+    label: "Quản lý người dùng",
+    shortLabel: "Người dùng",
+    description: "Tài khoản, trạng thái & gán Role",
+  },
+  {
+    id: "roles",
+    label: "Thêm & Quản lý Role",
+    shortLabel: "Thêm Role",
+    description: "Tạo Role mới & chi tiết quyền",
+  },
+  {
+    id: "features",
+    label: "Quản lý Tính năng",
+    shortLabel: "Tính năng",
+    description: "Phân quyền hiển thị & tính năng theo Role",
+  },
+  {
+    id: "ai-keys",
+    label: "Thiết lập Key API AI",
+    shortLabel: "Key API AI",
+    description: "Gemini, Groq, OpenAI & Claude",
+  },
 ];
 
 interface AdminHeaderProps {
@@ -38,10 +63,13 @@ interface AdminHeaderProps {
   onSelectSection: (section: AdminSection) => void;
   usersCount: number;
   rolesCount: number;
+  featuresCount?: number;
   configuredProvidersCount: number;
   totalProvidersCount: number;
   isRefreshing: boolean;
   onRefresh: () => void;
+  isSidebarOpen?: boolean;
+  onToggleSidebar?: () => void;
   themeColor?: string;
   onThemeColorChange?: (color: string, isDark: boolean) => void;
   onUserUpdate: (updatedUser: User) => void;
@@ -53,10 +81,13 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
   onSelectSection,
   usersCount,
   rolesCount,
+  featuresCount = 15,
   configuredProvidersCount,
   totalProvidersCount,
   isRefreshing,
   onRefresh,
+  isSidebarOpen = false,
+  onToggleSidebar,
   themeColor,
   onThemeColorChange,
   onUserUpdate,
@@ -80,13 +111,15 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
   const badgeForSection = (section: AdminSection): string => {
     if (section === "users") return String(usersCount);
     if (section === "roles") return String(rolesCount);
+    if (section === "features") return String(featuresCount);
     return `${configuredProvidersCount}/${totalProvidersCount}`;
   };
 
   const iconForSection = (section: AdminSection) => {
-    if (section === "users") return <Users className="w-3.5 h-3.5" />;
-    if (section === "roles") return <SlidersHorizontal className="w-3.5 h-3.5" />;
-    return <KeyRound className="w-3.5 h-3.5" />;
+    if (section === "users") return <Users className="w-3.5 h-3.5 shrink-0" />;
+    if (section === "roles") return <Shield className="w-3.5 h-3.5 shrink-0" />;
+    if (section === "features") return <LayoutGrid className="w-3.5 h-3.5 shrink-0" />;
+    return <KeyRound className="w-3.5 h-3.5 shrink-0" />;
   };
 
   const openAccountModal = (tab: "profile" | "password") => {
@@ -102,114 +135,97 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
   };
 
   const initial = (user.name || user.email || "A").trim().charAt(0).toUpperCase();
+  const activeItem =
+    ADMIN_SECTION_ITEMS.find((item) => item.id === activeSection) || ADMIN_SECTION_ITEMS[0];
 
   return (
     <>
-      <header className="sticky top-0 z-40 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/80 dark:border-white/10 shadow-2xs">
-        <div className="max-w-7xl mx-auto px-4 sm:px-8 py-2.5 flex flex-wrap items-center justify-between gap-3">
-          {/* Brand + Back to Studio */}
-          <div className="flex items-center gap-3">
+      <header className="sticky top-0 z-40 h-14 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md border-b border-slate-200/80 dark:border-white/10 shadow-sm shrink-0">
+        <div className="h-full w-full px-3 sm:px-6 flex items-center justify-between gap-2 sm:gap-4 flex-nowrap">
+          {/* Left: Mobile Sidebar Toggle + Studio Return + Brand */}
+          <div className="flex items-center gap-1.5 sm:gap-2.5 min-w-0">
+            {onToggleSidebar && (
+              <button
+                type="button"
+                onClick={onToggleSidebar}
+                aria-expanded={isSidebarOpen}
+                aria-label={isSidebarOpen ? "Đóng menu quản trị" : "Mở menu quản trị"}
+                className="lg:hidden inline-flex items-center justify-center w-8 h-8 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-slate-700 dark:text-slate-200 transition cursor-pointer shrink-0"
+              >
+                {isSidebarOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+              </button>
+            )}
+
             <button
               type="button"
               onClick={() => router.push("/")}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition cursor-pointer whitespace-nowrap shrink-0"
               title="Quay lại giao diện cắt ghép Studio"
             >
-              <ArrowLeft className="w-3.5 h-3.5" />
-              <span>Studio</span>
+              <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden sm:inline">Studio</span>
             </button>
 
-            <div className="flex items-center gap-2.5">
-              <div className="w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 flex items-center justify-center text-white shadow-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <div className="hidden sm:flex w-8 h-8 rounded-xl bg-gradient-to-tr from-indigo-600 to-violet-600 items-center justify-center text-white shadow-sm shrink-0">
                 <Scissors className="w-4 h-4" />
               </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h1 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white tracking-tight">
-                    AutoCut <span className="text-indigo-600 dark:text-indigo-400">Admin</span>
-                  </h1>
-                  <span className="hidden md:inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800">
-                    <ShieldCheck className="w-3 h-3" />
-                    Quản trị hệ thống
-                  </span>
-                </div>
+              <div className="flex items-center gap-2 min-w-0">
+                <h1 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white tracking-tight whitespace-nowrap truncate">
+                  AutoCut <span className="text-indigo-600 dark:text-indigo-400">Admin</span>
+                </h1>
+                <span className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200/80 dark:border-indigo-800 whitespace-nowrap shrink-0">
+                  <ShieldCheck className="w-3 h-3 shrink-0" />
+                  <span>{activeItem.shortLabel}</span>
+                </span>
               </div>
             </div>
           </div>
 
-          {/* Section Navigation */}
-          <nav
-            aria-label="Điều hướng trang quản trị"
-            className="flex items-center gap-1.5 bg-slate-100/80 dark:bg-white/5 p-1 rounded-xl border border-slate-200/70 dark:border-white/10 overflow-x-auto max-w-full"
-          >
-            {ADMIN_SECTION_ITEMS.map((item) => {
-              const active = activeSection === item.id;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => onSelectSection(item.id)}
-                  aria-current={active ? "page" : undefined}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition whitespace-nowrap cursor-pointer ${
-                    active
-                      ? "bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-2xs border border-indigo-200/60 dark:border-indigo-700/50"
-                      : "text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/60 dark:hover:bg-white/10"
-                  }`}
-                >
-                  {iconForSection(item.id)}
-                  <span className="hidden lg:inline">{item.label}</span>
-                  <span className="lg:hidden">{item.shortLabel}</span>
-                  <span
-                    className={`px-1.5 py-0.2 rounded-full text-[10px] font-mono tabular-nums ${
-                      active
-                        ? "bg-indigo-50 dark:bg-indigo-950/80 text-indigo-700 dark:text-indigo-300"
-                        : "bg-white/80 dark:bg-white/10 text-slate-500 dark:text-slate-300"
-                    }`}
-                  >
-                    {badgeForSection(item.id)}
-                  </span>
-                </button>
-              );
-            })}
-          </nav>
-
-          {/* Actions, Appearance Pickers & Account Menu */}
-          <div className="flex items-center gap-2">
+          {/* Right: Refresh + Appearance Pickers + Account Menu */}
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={onRefresh}
               disabled={isRefreshing}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition cursor-pointer disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 px-2 sm:px-3 py-1.5 rounded-xl border border-slate-200 dark:border-white/10 bg-white dark:bg-white/5 hover:bg-slate-50 dark:hover:bg-white/10 text-xs font-semibold text-slate-700 dark:text-slate-200 transition cursor-pointer disabled:opacity-50 whitespace-nowrap shrink-0"
               title="Làm mới dữ liệu quản trị"
             >
-              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? "animate-spin" : ""}`} />
-              <span className="hidden sm:inline">Làm mới</span>
+              <RefreshCw className={`w-3.5 h-3.5 shrink-0 ${isRefreshing ? "animate-spin" : ""}`} />
+              <span className="hidden lg:inline">Làm mới</span>
             </button>
 
-            <FontSizePicker />
+            <div className="hidden sm:block shrink-0">
+              <FontSizePicker />
+            </div>
 
-            <ThemeColorPicker currentColor={themeColor} onColorChange={onThemeColorChange} />
+            <div className="shrink-0">
+              <ThemeColorPicker currentColor={themeColor} onColorChange={onThemeColorChange} />
+            </div>
 
             {/* User Account Dropdown */}
-            <div className="relative pl-1.5 border-l border-slate-200/80 dark:border-white/10" ref={dropdownRef}>
+            <div
+              className="relative pl-1.5 border-l border-slate-200/80 dark:border-white/10 shrink-0"
+              ref={dropdownRef}
+            >
               <button
                 type="button"
                 onClick={() => setShowDropdown((prev) => !prev)}
-                className="flex items-center gap-2 p-1 pl-1.5 pr-2 rounded-full hover:bg-slate-100/80 dark:hover:bg-white/10 transition border border-transparent hover:border-slate-200/80 dark:hover:border-white/10 cursor-pointer"
+                className="flex items-center gap-2 p-1 pl-1.5 pr-2 rounded-full hover:bg-slate-100/80 dark:hover:bg-white/10 transition border border-transparent hover:border-slate-200/80 dark:hover:border-white/10 cursor-pointer whitespace-nowrap"
                 aria-expanded={showDropdown}
                 aria-haspopup="menu"
               >
                 <div
                   className={`w-7 h-7 rounded-full bg-gradient-to-tr ${
                     user.avatarColor || "from-indigo-600 to-blue-600"
-                  } flex items-center justify-center text-white text-xs font-bold shadow-xs`}
+                  } flex items-center justify-center text-white text-xs font-bold shadow-sm shrink-0`}
                 >
                   {initial}
                 </div>
-                <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 hidden sm:inline max-w-[130px] truncate">
+                <span className="text-xs font-semibold text-slate-800 dark:text-slate-100 hidden md:inline max-w-[115px] truncate">
                   {user.name || user.email}
                 </span>
-                <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
               </button>
 
               {showDropdown && (
@@ -221,17 +237,47 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
                     <div
                       className={`w-9 h-9 rounded-xl bg-gradient-to-tr ${
                         user.avatarColor || "from-indigo-600 to-blue-600"
-                      } flex items-center justify-center text-white text-sm font-bold shadow-xs shrink-0`}
+                      } flex items-center justify-center text-white text-sm font-bold shadow-sm shrink-0`}
                     >
                       {initial}
                     </div>
                     <div className="overflow-hidden">
                       <div className="font-bold text-slate-900 dark:text-white truncate">{user.name}</div>
-                      <div className="text-[10px] text-indigo-600 dark:text-indigo-400 font-semibold truncate">
+                      <div className="text-[11px] text-indigo-600 dark:text-indigo-400 font-semibold truncate">
                         {user.roleName || user.role}
                       </div>
-                      <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate">{user.email}</div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{user.email}</div>
                     </div>
+                  </div>
+
+                  {/* Quick Section Nav on small screens */}
+                  <div className="lg:hidden space-y-0.5 mb-1.5 pb-1.5 border-b border-slate-100 dark:border-white/10">
+                    {ADMIN_SECTION_ITEMS.map((item) => {
+                      const active = activeSection === item.id;
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => {
+                            setShowDropdown(false);
+                            onSelectSection(item.id);
+                          }}
+                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg font-medium transition cursor-pointer ${
+                            active
+                              ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold"
+                              : "text-slate-700 dark:text-slate-200 hover:bg-slate-100/80 dark:hover:bg-white/10"
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 truncate">
+                            {iconForSection(item.id)}
+                            <span className="truncate">{item.label}</span>
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded-full text-[11px] font-mono tabular-nums bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300">
+                            {badgeForSection(item.id)}
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
 
                   <div className="space-y-0.5">
