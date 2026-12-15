@@ -129,6 +129,12 @@ public class VideoController {
     /** F08 — null trong test dựng tay; production luôn có qua {@link #setAuditService}. */
     private com.autocut.audit.AuditService auditService;
 
+    /**
+     * Pool cắt clip song song cho {@code /render} (bean {@code cutClipPool}).
+     * Null trong test dựng tay → render chạy tuần tự như trước.
+     */
+    private java.util.concurrent.ExecutorService renderCutPool;
+
     /** F44 — kiểm tra gói cước (GUEST/FREE) có phải chèn logo watermark khi export MP4 không. */
     private com.autocut.plan.PlanService planService;
 
@@ -287,6 +293,22 @@ public class VideoController {
     @Autowired
     public void setAuditService(com.autocut.audit.AuditService auditService) {
         this.auditService = auditService;
+    }
+
+    /**
+     * Pool cắt nhiều clip của MỘT lần render (bean {@code cutClipPool}).
+     *
+     * <p>Trước đây {@code executeRenderSegments} duyệt {@code for} tuần tự nên giao diện
+     * ghi "đang cắt song song" mà thực tế cắt lần lượt: 2 clip phải chờ nhau, và mỗi
+     * clip lại tải lại toàn bộ video nguồn từ R2.
+     *
+     * <p>Dùng setter vì lớp này đã có 6 constructor tiện cho test. {@code required = false}
+     * để test dựng controller bằng tay vẫn chạy tuần tự như cũ.
+     */
+    @Autowired(required = false)
+    public void setRenderCutPool(@org.springframework.beans.factory.annotation.Qualifier("cutClipPool")
+                                 java.util.concurrent.ExecutorService renderCutPool) {
+        this.renderCutPool = renderCutPool;
     }
 
     /** F44: ép Fail-Fast khi chạy Spring Boot để không lọt clip không watermark cho GUEST/FREE. */
@@ -1148,10 +1170,16 @@ public class VideoController {
                 }
             });
 
-            boolean finished = process.waitFor(10, TimeUnit.MINUTES);
+            // Trần thời gian chờ phải theo ĐỘ DÀI video, không phải hằng số.
+            // Đo thật: video 2 giờ (7191s) mất 486s khi mạng tốt, có lần tới 14,4 phút
+            // vì tải nguồn chậm — trần cứng 10 phút cũ giết tiến trình giữa chừng và
+            // người dùng thấy "phân tích tự dừng".
+            long timeoutMinutes = analyzeTimeoutMinutes(duration);
+            boolean finished = process.waitFor(timeoutMinutes, TimeUnit.MINUTES);
             if (!finished) {
                 process.destroyForcibly();
-                log.error("Tiến trình Python AI vượt quá thời gian chờ (10 phút) cho video '{}'", videoName);
+                log.error("Tiến trình Python AI vượt quá thời gian chờ ({} phút) cho video '{}' ({}s)",
+                        timeoutMinutes, videoName, duration);
             }
 
             String processLog = "";
@@ -2114,78 +2142,122 @@ public class VideoController {
             }
 
             List<Map<String, Object>> renderedFiles = new ArrayList<>();
-            int successCount = 0;
-            String lastCutError = null;
 
-            for (Object segObj : rawSegments) {
-                if (!(segObj instanceof Map<?, ?> rawMap)) continue;
-                @SuppressWarnings("unchecked")
-                Map<String, Object> segMap = (Map<String, Object>) rawMap;
+            // Gom hết clip cần cắt TRƯỚC, rồi mới cắt — nhờ vậy cắt được song song và
+            // nguồn video chỉ phải tải về đĩa một lần cho cả lần render.
+            List<RenderClip> clips = new ArrayList<>();
+            Path workDir = Files.createTempDirectory("autocut_render_");
+            Map<String, String> materializedSources = new java.util.concurrent.ConcurrentHashMap<>();
+            Map<Integer, Map<String, Object>> done = new java.util.concurrent.ConcurrentHashMap<>();
+            java.util.concurrent.atomic.AtomicReference<String> cutError =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            int successCount;
+            String lastCutError;
 
-                String segVideoName = firstNonBlankString(segMap.get("videoName"), videoName);
-                String segVideoHash = firstNonBlankString(segMap.get("videoHash"), defaultVideoHash);
-                String segVideoUrl = firstNonBlankString(segMap.get("videoUrl"), defaultVideoUrl);
-                String segSourcePath = resolveMergeVideoSource(segVideoName, segVideoHash, segVideoUrl);
-                if (segSourcePath == null || segSourcePath.isBlank()) {
-                    return ResponseEntity.badRequest().body(Map.of(
-                            "status", "ERROR",
-                            "error", "Không tìm thấy video nguồn khớp với '" + abbreviate(segVideoName)
-                                    + "'. Vui lòng kiểm tra hoặc tải video lên trước."));
+            try {
+                // Chỉ tải nguồn về đĩa khi có NHIỀU clip: một clip thì ffmpeg đọc một
+                // lần là đủ, tải sẵn chỉ làm chậm và biến luồng đơn thành phụ thuộc mạng.
+                int totalClips = 0;
+                for (Object segObj : rawSegments) {
+                    if (!(segObj instanceof Map<?, ?> m)) continue;
+                    Object parts = m.get("parts");
+                    totalClips += (parts instanceof List<?> pl && !pl.isEmpty()) ? pl.size() : 1;
                 }
-                log.info("Nguồn video để cắt đoạn: {}", segSourcePath);
+                final boolean reuseSource = totalClips > 1;
 
-                Object partsObj = segMap.get("parts");
-                if (partsObj instanceof List<?> partsList && !partsList.isEmpty()) {
-                    for (Object pObj : partsList) {
-                        if (!(pObj instanceof Map<?, ?> rawPMap)) continue;
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> pMap = (Map<String, Object>) rawPMap;
-                        String rawRelFile = pMap.get("file") != null ? String.valueOf(pMap.get("file")) : "";
-                        String relFile = sanitizeRelativeClipPath(rawRelFile, "part_" + (successCount + 1) + ".mp4");
-                        double start = pMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
-                        double end = pMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
+                for (Object segObj : rawSegments) {
+                    if (!(segObj instanceof Map<?, ?> rawMap)) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> segMap = (Map<String, Object>) rawMap;
+
+                    String segVideoName = firstNonBlankString(segMap.get("videoName"), videoName);
+                    String segVideoHash = firstNonBlankString(segMap.get("videoHash"), defaultVideoHash);
+                    String segVideoUrl = firstNonBlankString(segMap.get("videoUrl"), defaultVideoUrl);
+                    String segSourcePath = resolveMergeVideoSource(segVideoName, segVideoHash, segVideoUrl);
+                    if (segSourcePath == null || segSourcePath.isBlank()) {
+                        return ResponseEntity.badRequest().body(Map.of(
+                                "status", "ERROR",
+                                "error", "Không tìm thấy video nguồn khớp với '" + abbreviate(segVideoName)
+                                        + "'. Vui lòng kiểm tra hoặc tải video lên trước."));
+                    }
+                    log.info("Nguồn video để cắt đoạn: {}", segSourcePath);
+
+                    // Trước đây đường dẫn này là URL R2, nên MỖI clip lại để ffmpeg
+                    // tải lại toàn bộ video (1,15 GB ≈ 4 phút). Tải một lần ở đây.
+                    final String cutSource = reuseSource
+                            ? materializeRenderSource(segSourcePath, workDir, materializedSources)
+                            : segSourcePath;
+
+                    Object partsObj = segMap.get("parts");
+                    if (partsObj instanceof List<?> partsList && !partsList.isEmpty()) {
+                        int partNo = 0;
+                        for (Object pObj : partsList) {
+                            if (!(pObj instanceof Map<?, ?> rawPMap)) continue;
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> pMap = (Map<String, Object>) rawPMap;
+                            partNo++;
+                            String rawRelFile = pMap.get("file") != null ? String.valueOf(pMap.get("file")) : "";
+                            String relFile = sanitizeRelativeClipPath(rawRelFile, "part_" + partNo + ".mp4");
+                            double start = pMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
+                            double end = pMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
+
+                            File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
+                            clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end));
+                        }
+                    } else {
+                        String slug = segMap.get("slug") != null ? String.valueOf(segMap.get("slug")) : "clip";
+                        double start = segMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
+                        double end = segMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
+                        String relFile = sanitizeRelativeClipPath(slug + ".mp4",
+                                "clip_" + (clips.size() + 1) + ".mp4");
 
                         File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                        log.info("Đang thực hiện cắt clip: {} [{} -> {}]", relFile, start, end);
-                        CutResult cutResult = watermark
-                            ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end)
-                            : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
-
-                        if (cutResult.success()) {
-                            successCount++;
-                            renderedFiles.add(Map.of(
-                                "file", relFile,
-                                "sizeBytes", cutResult.outputSizeBytes(),
-                                "executionMs", cutResult.executionTimeMs(),
-                                "path", outFile.getAbsolutePath()
-                            ));
-                        } else {
-                            lastCutError = cutResult.errorMessage();
-                        }
-                    }
-                } else {
-                    String slug = segMap.get("slug") != null ? String.valueOf(segMap.get("slug")) : "clip";
-                    double start = segMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
-                    double end = segMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
-                    String relFile = sanitizeRelativeClipPath(slug + ".mp4", "clip_" + (successCount + 1) + ".mp4");
-
-                    File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                    CutResult cutResult = watermark
-                        ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end)
-                        : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
-                    if (cutResult.success()) {
-                        successCount++;
-                        renderedFiles.add(Map.of(
-                            "file", relFile,
-                            "sizeBytes", cutResult.outputSizeBytes(),
-                            "executionMs", cutResult.executionTimeMs(),
-                            "path", outFile.getAbsolutePath()
-                        ));
-                    } else {
-                        lastCutError = cutResult.errorMessage();
+                        clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end));
                     }
                 }
+
+                log.info("Bắt đầu cắt {} clip (song song tối đa {})", clips.size(),
+                        renderCutPool == null ? 1 : "theo cấu hình pool");
+
+                if (renderCutPool == null || clips.size() <= 1) {
+                    // Test dựng controller bằng tay không có pool → chạy tuần tự.
+                    for (RenderClip clip : clips) {
+                        cutRenderClip(clip, clips.size(), done, cutError, watermark);
+                    }
+                } else {
+                    List<java.util.concurrent.Future<?>> futures = new ArrayList<>(clips.size());
+                    for (RenderClip clip : clips) {
+                        futures.add(renderCutPool.submit(
+                                () -> cutRenderClip(clip, clips.size(), done, cutError, watermark)));
+                    }
+                    // Chờ hết rồi mới trả lời: nếu bỏ qua, controller trả response khi
+                    // clip còn đang cắt và người dùng nhận danh sách thiếu file.
+                    for (java.util.concurrent.Future<?> f : futures) {
+                        try {
+                            f.get();
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            cutError.compareAndSet(null, "Bị ngắt khi đang cắt clip");
+                        } catch (java.util.concurrent.ExecutionException ee) {
+                            Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                            cutError.compareAndSet(null, "Cắt clip thất bại: " + cause.getMessage());
+                        }
+                    }
+                }
+
+                // Giữ đúng thứ tự phân đoạn như payload, không phụ thuộc clip nào xong trước.
+                for (int i = 0; i < clips.size(); i++) {
+                    Map<String, Object> entry = done.get(i);
+                    if (entry != null) {
+                        renderedFiles.add(entry);
+                    }
+                }
+                successCount = renderedFiles.size();
+                lastCutError = cutError.get();
+            } finally {
+                deleteQuietly(workDir);
             }
+
 
             if (!rawSegments.isEmpty() && successCount == 0) {
                 String errMsg = (lastCutError != null && !lastCutError.isBlank())
@@ -3072,6 +3144,127 @@ public class VideoController {
             }
         }
         return fallback != null ? fallback : "";
+    }
+
+    /** Một clip cần cắt trong một lần render — tách ra để cắt song song được. */
+    private record RenderClip(int index, String relFile, File outFile, String source, double start, double end) {
+    }
+
+    /**
+     * Cắt một clip và ghi kết quả vào {@code done} theo đúng vị trí.
+     *
+     * <p>Không ném ra ngoài: lỗi của một clip không được làm chết các clip còn lại —
+     * người dùng vẫn nhận được những clip cắt thành công thay vì mất trắng.
+     */
+    private void cutRenderClip(RenderClip clip, int total,
+                               Map<Integer, Map<String, Object>> done,
+                               java.util.concurrent.atomic.AtomicReference<String> lastError,
+                               boolean watermark) {
+        try {
+            log.info("Đang cắt clip {}/{}: {} [{} -> {}]",
+                    clip.index() + 1, total, clip.relFile(), clip.start(), clip.end());
+            CutResult cutResult = watermark
+                    ? videoCutter.cutWithWatermark(clip.source(), clip.outFile().getAbsolutePath(),
+                            clip.start(), clip.end())
+                    : videoCutter.cut(clip.source(), clip.outFile().getAbsolutePath(),
+                            clip.start(), clip.end());
+
+            if (cutResult.success()) {
+                done.put(clip.index(), Map.of(
+                        "file", clip.relFile(),
+                        "sizeBytes", cutResult.outputSizeBytes(),
+                        "executionMs", cutResult.executionTimeMs(),
+                        "path", clip.outFile().getAbsolutePath()
+                ));
+            } else {
+                lastError.compareAndSet(null, cutResult.errorMessage());
+                log.warn("Cắt clip {} thất bại: {}", clip.relFile(), cutResult.errorMessage());
+            }
+        } catch (Exception e) {
+            lastError.compareAndSet(null, "Cắt clip " + clip.relFile() + " thất bại: " + e.getMessage());
+            log.warn("Cắt clip {} ném ngoại lệ: {}", clip.relFile(), e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Tải video nguồn từ xa về đĩa MỘT lần cho cả lần render.
+     *
+     * <p>Lý do: ffmpeg đọc trực tiếp URL R2 phải kéo toàn bộ tệp (video 2 giờ ≈ 1,15 GB).
+     * Cắt N clip theo cách cũ là N lần tải, mỗi lần vài phút — đo thực tế 1 clip 16 phút
+     * mất 9 phút, phần lớn là chờ mạng. Tải một lần rồi cắt trên đĩa cũng cho kết quả
+     * cắt y hệt vì VideoCutter dùng cùng tham số cho nguồn local và remote.
+     *
+     * <p>Nếu tải lỗi thì trả lại URL để vẫn cắt được như trước, chỉ chậm hơn.
+     */
+    private String materializeRenderSource(String source, Path workDir, Map<String, String> cache) {
+        if (source == null || source.isBlank() || !com.autocut.video.VideoCutter.isRemoteUrl(source)) {
+            return source;
+        }
+        String cached = cache.get(source);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            String name = source.substring(source.lastIndexOf('/') + 1);
+            int q = name.indexOf('?');
+            if (q >= 0) {
+                name = name.substring(0, q);
+            }
+            if (!name.contains(".")) {
+                name = name + ".mp4";
+            }
+            Path local = workDir.resolve(name);
+            long t0 = System.currentTimeMillis();
+            log.info("Tải video nguồn về đĩa một lần: {} -> {}", abbreviate(source), local.getFileName());
+            java.net.URLConnection conn = java.net.URI.create(source).toURL().openConnection();
+            conn.setConnectTimeout(30_000);
+            conn.setReadTimeout(120_000);
+            try (java.io.InputStream in = conn.getInputStream()) {
+                Files.copy(in, local, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            log.info("Đã tải nguồn xong trong {} ms ({} bytes)",
+                    System.currentTimeMillis() - t0, Files.size(local));
+            String path = local.toAbsolutePath().toString();
+            cache.put(source, path);
+            return path;
+        } catch (Exception e) {
+            log.warn("Không tải được nguồn {}, sẽ cắt trực tiếp từ URL: {}", abbreviate(source), e.getMessage());
+            return source;
+        }
+    }
+
+    /** Xoá thư mục tạm mà không làm hỏng response nếu xoá lỗi. */
+    private static void deleteQuietly(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (java.util.stream.Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Exception ignored) {
+                    // Tệp đang bị ffmpeg giữ trên Windows: bỏ qua, OS dọn sau.
+                }
+            });
+        } catch (Exception ignored) {
+            // Không có gì để làm — thư mục tạm sẽ được OS dọn.
+        }
+    }
+
+    /**
+     * Trần thời gian chờ module AI, tính theo độ dài video.
+     *
+     * <p>Số đo thật trên máy này: video 2 giờ (7191 giây) mất 486 giây khi mạng tốt
+     * (0,068× thời lượng), và 14,4 phút khi R2 chậm. Vì vậy cho 0,5× thời lượng, tối
+     * thiểu 20 phút — rộng gấp ~7 lần mức đo được, đủ cho mạng chậm mà vẫn có trần để
+     * không treo vô hạn khi tiến trình thật sự kẹt.
+     */
+    static long analyzeTimeoutMinutes(double durationSeconds) {
+        if (!(durationSeconds > 0)) {          // NaN hoặc <= 0
+            return 20L;
+        }
+        long byDuration = (long) Math.ceil(durationSeconds / 60.0 * 0.5);
+        return Math.max(20L, byDuration);
     }
 
     private String resolveMergeVideoSource(String videoName, String videoHash, String videoUrl) {

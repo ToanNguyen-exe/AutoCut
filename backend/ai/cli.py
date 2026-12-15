@@ -695,6 +695,94 @@ def _find_matching_transcript_or_video(
     return TranscriptOutput(video=clean_vname, duration=eff_dur, sentences=synth_sentences)
 
 
+def enforce_min_segment_duration(
+    segments_data: Optional[Dict[str, Any]],
+    min_seconds: float,
+    logger_=None,
+) -> Optional[Dict[str, Any]]:
+    """Gộp phân đoạn quá ngắn vào phân đoạn liền trước.
+
+    Vì sao cần: LLM có thể trả về phân đoạn chỉ gồm MỘT câu, khi đó ``start_id`` bằng
+    ``end_id`` và độ dài rơi xuống khoảng 1 giây. Gặp thật trên video 2 giờ: 9 phân đoạn
+    thì 3 phân đoạn liền nhau đúng 1,0 giây (S0709→S0709, S0710→S0710, S0711→S0711) —
+    clip rác, không xem được.
+
+    ``config.yaml`` đã có ``duration.min_duration: 30`` đúng cho mục đích này nhưng
+    nhánh Python chưa bao giờ đọc tới, nên phải chặn ngay tại đây: đây là nơi duy nhất
+    sinh ra tệp segments mà giao diện đọc.
+
+    Gộp vào phân đoạn TRƯỚC (giữ nguyên mốc bắt đầu của nó) vì phân đoạn ngắn thường là
+    phần tiếp nối của chủ đề vừa nói. Nếu phân đoạn đầu tiên quá ngắn thì gộp vào phân
+    đoạn sau, để không phải tạo phân đoạn mồ côi.
+    """
+    log = logger_ or logger
+    if not isinstance(segments_data, dict):
+        return segments_data
+    segs = segments_data.get("segments")
+    if not isinstance(segs, list) or len(segs) < 2:
+        return segments_data
+    if not (min_seconds and min_seconds > 0):
+        return segments_data
+
+    def duration(seg):
+        try:
+            return float(seg.get("end")) - float(seg.get("start"))
+        except (TypeError, ValueError):
+            return 0.0
+
+    merged: List[Dict[str, Any]] = []
+    dropped = 0
+    for seg in segs:
+        if not isinstance(seg, dict):
+            continue
+        cur = dict(seg)
+        if duration(cur) < min_seconds and merged:
+            prev = merged[-1]
+            prev["end"] = cur.get("end", prev.get("end"))
+            prev["end_id"] = cur.get("end_id", prev.get("end_id"))
+            prev_topic = str(prev.get("topic") or "").strip()
+            cur_topic = str(cur.get("topic") or "").strip()
+            if cur_topic and cur_topic not in prev_topic:
+                prev["topic"] = f"{prev_topic} & {cur_topic}" if prev_topic else cur_topic
+            log.info(
+                "[SEGMENT] Gộp phân đoạn ngắn %.1fs (< %.0fs) '%s' vào '%s'",
+                duration(cur), min_seconds, cur_topic[:50], prev_topic[:50],
+            )
+            dropped += 1
+            continue
+        merged.append(cur)
+
+    # Phân đoạn ĐẦU quá ngắn: gộp vào phân đoạn kế tiếp thay vì để mồ côi.
+    while len(merged) >= 2 and duration(merged[0]) < min_seconds:
+        first = merged.pop(0)
+        nxt = merged[0]
+        nxt["start"] = first.get("start", nxt.get("start"))
+        nxt["start_id"] = first.get("start_id", nxt.get("start_id"))
+        first_topic = str(first.get("topic") or "").strip()
+        nxt_topic = str(nxt.get("topic") or "").strip()
+        if first_topic and first_topic not in nxt_topic:
+            nxt["topic"] = f"{first_topic} & {nxt_topic}" if nxt_topic else first_topic
+        log.info(
+            "[SEGMENT] Gộp phân đoạn đầu ngắn %.1fs vào phân đoạn kế tiếp",
+            duration(first),
+        )
+        dropped += 1
+
+    # Giữ liền mạch tuyệt đối: không khe hở, không chồng lấn giữa các phân đoạn.
+    for i in range(1, len(merged)):
+        merged[i]["start"] = merged[i - 1].get("end")
+
+    if dropped:
+        log.info(
+            "[SEGMENT] Đã gộp %d phân đoạn ngắn: %d -> %d phân đoạn",
+            dropped, len(segs), len(merged),
+        )
+
+    out = dict(segments_data)
+    out["segments"] = merged
+    return out
+
+
 def save_segments_to_segments_folder(segments_data: Dict[str, Any], lesson_or_video: str) -> Path:
     """Lưu duy nhất 1 tệp segments json phân đoạn cho video vào thư mục segments/ của AutoCut."""
     from .post_processor import sanitize_transcript_stem
@@ -902,6 +990,16 @@ def _run_backend_analysis_body(
         int(metrics.get("prompt_tokens", 0)),
         int(metrics.get("completion_tokens", 0)),
     )
+
+    # Chặn clip rác TRƯỚC khi lưu: LLM có thể trả phân đoạn chỉ 1 câu (~1 giây).
+    # Đây là nơi duy nhất sinh ra tệp segments mà giao diện đọc, nên phải sửa tại đây.
+    try:
+        from .config_loader import default_ai_config
+        dur_cfg = (getattr(default_ai_config, "raw_config", None) or {}).get("duration") or {}
+        _min_dur = float(dur_cfg.get("min_duration", 30) or 0)
+    except Exception:
+        _min_dur = 30.0
+    segments_data = enforce_min_segment_duration(segments_data, _min_dur)
 
     # Tự động xuất file json phân đoạn vào thư mục segments/ ngay khi phân tích AI
     save_segments_to_segments_folder(segments_data, lesson or video_name)
