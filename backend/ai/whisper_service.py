@@ -32,7 +32,7 @@ try:
 except Exception:
     pass
 
-from .models import Sentence, TranscriptOutput
+from .models import Sentence, TranscriptOutput, Word
 from .prompt_builder import build_initial_prompt
 from .config_loader import atomic_write_text, default_ai_config
 from .post_processor import post_process_transcript, merge_fragmented_segments, sanitize_transcript_stem
@@ -197,11 +197,23 @@ class WhisperTranscriber:
 
         for seg in segments_gen:
             processed_audio_sec = float(getattr(seg, "end", 0.0) or 0.0)
-            raw_segments.append({
+            seg_words = []
+            raw_words = getattr(seg, "words", None) or []
+            for w in raw_words:
+                w_text = str(getattr(w, "word", "") or "").strip()
+                if not w_text:
+                    continue
+                w_start = round(float(getattr(w, "start", 0.0) or 0.0), 3)
+                w_end = round(max(float(getattr(w, "end", w_start) or w_start), w_start), 3)
+                seg_words.append({"word": w_text, "start": w_start, "end": w_end})
+            seg_dict = {
                 "start": float(getattr(seg, "start", 0.0) or 0.0),
                 "end": processed_audio_sec,
                 "text": str(getattr(seg, "text", "") or ""),
-            })
+            }
+            if seg_words:
+                seg_dict["words"] = seg_words
+            raw_segments.append(seg_dict)
             elapsed = max(0.001, time.perf_counter() - start_wall)
 
             if total_duration and total_duration > 0:
@@ -297,7 +309,10 @@ class WhisperTranscriber:
                     )
                 except TypeError:
                     groq_res = transcribe_with_groq(media_path, api_key=groq_api_key, output_file=output_file)
-                atomic_write_text(cache_file, groq_res.model_dump_json(indent=2, exclude_none=True))
+                atomic_write_text(
+                    cache_file,
+                    groq_res.model_dump_json(indent=2, exclude_none=True, include_words=True),
+                )
                 return groq_res
             except Exception as groq_err:
                 logger.warning(f"[!] Groq API gap su co ({groq_err}), chuyen sang chay offline Faster-Whisper...")
@@ -315,7 +330,7 @@ class WhisperTranscriber:
                 speech_pad_ms=default_ai_config.vad_speech_pad_ms,
                 threshold=0.5
             ),
-            word_timestamps=False,
+            word_timestamps=True,
             condition_on_previous_text=False,
             no_repeat_ngram_size=3,
             repetition_penalty=1.2,
@@ -373,14 +388,21 @@ class WhisperTranscriber:
         digit_count = 5 if total_merged > 9999 else 4
         sentences: List[Sentence] = []
 
+        has_any_words = False
         for idx, item in enumerate(merged_items, start=1):
             sentence_id = f"S{idx:0{digit_count}d}"
+            raw_words = item.get("words")
+            word_models = [Word(**w) if isinstance(w, dict) else w for w in raw_words] if raw_words else None
+            if word_models:
+                has_any_words = True
             sentences.append(
                 Sentence(
                     id=sentence_id,
                     start=item["start"],
                     end=item["end"],
-                    text=item["text"]
+                    text=item["text"],
+                    words=word_models,
+                    approximate=True if not word_models else None,
                 )
             )
 
@@ -392,10 +414,14 @@ class WhisperTranscriber:
         transcript_output = TranscriptOutput(
             video=media_p.name,
             duration=total_duration,
-            sentences=sentences
+            sentences=sentences,
+            approximate=True if (sentences and not has_any_words) else None,
         )
 
-        atomic_write_text(cache_file, transcript_output.model_dump_json(indent=2, exclude_none=True))
+        atomic_write_text(
+            cache_file,
+            transcript_output.model_dump_json(indent=2, exclude_none=True, include_words=True),
+        )
         logger.info(f"Da luu transcript vao cache: {cache_file}")
 
         if output_file:

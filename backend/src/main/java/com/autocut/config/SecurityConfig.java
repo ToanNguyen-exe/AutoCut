@@ -87,6 +87,9 @@ public class SecurityConfig {
                         // Trước đây rơi vào anyRequest().permitAll() nên request ẩn danh
                         // vẫn tạo được phiên và rơi vào thư mục 'guest' dùng chung.
                         .requestMatchers("/api/v1/uploads/**").authenticated()
+                        // F02/F23/AD-5: tài nguyên v1 theo video/topic (access, subtitles...) bắt buộc
+                        // xác thực ngay tại SecurityFilterChain để request ẩn danh nhận 401 AUTH_REQUIRED.
+                        .requestMatchers("/api/v1/videos/**", "/api/v1/topics/**").authenticated()
                         // F06: phần còn lại mở cho cả người chưa đăng nhập. Hàng rào giới hạn
                         // nằm ở RateLimitFilter với bảng riêng cho guest (analyze 1/ngày,
                         // render 2/ngày) — chặt hơn hẳn user đã đăng nhập.
