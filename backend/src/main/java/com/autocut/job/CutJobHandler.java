@@ -3,10 +3,12 @@ package com.autocut.job;
 import com.autocut.dto.Models.CutClipInfo;
 import com.autocut.dto.Models.CutJobStatus;
 import com.autocut.dto.Models.CutRequestDTO;
+import com.autocut.plan.PlanService;
 import com.autocut.service.BatchVideoCutService;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Component;
 
 import java.io.File;
@@ -42,10 +44,16 @@ public class CutJobHandler implements JobHandler {
 
     private final BatchVideoCutService cutService;
     private final ObjectMapper objectMapper;
+    private PlanService planService;
 
     public CutJobHandler(BatchVideoCutService cutService) {
         this.cutService = cutService;
         this.objectMapper = new ObjectMapper();
+    }
+
+    @Autowired(required = false)
+    public void setPlanService(PlanService planService) {
+        this.planService = planService;
     }
 
     @Override
@@ -69,14 +77,24 @@ public class CutJobHandler implements JobHandler {
                     "Không tìm thấy tệp video nguồn: " + request.videoName());
         }
 
+        boolean watermark = planService != null && planService.requiresWatermarkForUser(ctx.getOwnerId());
+
         BatchVideoCutService.CutOutcome outcome;
         try {
-            outcome = cutService.cutAllClips(
-                    request,
-                    sourceFile,
-                    ctx.getVideoId(),
-                    ctx::isCancelRequested,
-                    ctx::updateProgress);
+            outcome = watermark
+                    ? cutService.cutAllClips(
+                            request,
+                            sourceFile,
+                            ctx.getVideoId(),
+                            ctx::isCancelRequested,
+                            ctx::updateProgress,
+                            true)
+                    : cutService.cutAllClips(
+                            request,
+                            sourceFile,
+                            ctx.getVideoId(),
+                            ctx::isCancelRequested,
+                            ctx::updateProgress);
         } catch (com.autocut.service.CutClipException ex) {
             // Dịch sang lỗi có thể thử lại: đĩa đầy hay ffmpeg bận là tạm thời,
             // worker nên thử lại thay vì đánh FAILED luôn.
@@ -88,20 +106,24 @@ public class CutJobHandler implements JobHandler {
             log.info("Job {} nhận yêu cầu huỷ — dừng sau {} clip", ctx.getJobId(), clips.size());
             return resultJson(CutJobStatus.FAILED, clips,
                     "Đã huỷ theo yêu cầu sau " + clips.size() + "/" + total + " clip",
-                    CANCELLED);
+                    CANCELLED, outcome.warnings());
         }
 
         ctx.updateProgress(100, "Đã cắt xong " + clips.size() + " clip");
         return resultJson(CutJobStatus.COMPLETED, clips,
-                "Hoàn tất " + clips.size() + "/" + total + " clip", null);
+                "Hoàn tất " + clips.size() + "/" + total + " clip", null, outcome.warnings());
     }
 
-    private String resultJson(CutJobStatus status, List<CutClipInfo> clips, String message, String error)
+    private String resultJson(CutJobStatus status, List<CutClipInfo> clips, String message, String error,
+                              List<Map<String, Object>> warnings)
             throws Exception {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("status", status.name());
         body.put("message", message);
         body.put("clips", clips);
+        if (warnings != null && !warnings.isEmpty()) {
+            body.put("warnings", warnings);
+        }
         if (error != null) {
             body.put("error", error);
         }

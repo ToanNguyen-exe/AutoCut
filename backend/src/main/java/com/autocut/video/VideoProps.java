@@ -36,6 +36,12 @@ public class VideoProps {
      */
     private boolean concatAllowReencode = false;
 
+    /** Font tiếng Việt mặc định khi ghi cứng phụ đề bằng FFmpeg libass (F23). */
+    private String subtitleFont = "Noto Sans";
+
+    /** Thư mục chứa font tùy chọn (ví dụ backend/assets/fonts); để trống thì dùng font hệ thống. */
+    private String subtitleFontsDir = "";
+
     public VideoProps() {}
 
     public VideoProps(String ffprobePath, String ffmpegPath, int timeoutSeconds) {
@@ -136,5 +142,21 @@ public class VideoProps {
 
     public void setConcatAllowReencode(boolean concatAllowReencode) {
         this.concatAllowReencode = concatAllowReencode;
+    }
+
+    public String getSubtitleFont() {
+        return subtitleFont;
+    }
+
+    public void setSubtitleFont(String subtitleFont) {
+        this.subtitleFont = subtitleFont;
+    }
+
+    public String getSubtitleFontsDir() {
+        return subtitleFontsDir;
+    }
+
+    public void setSubtitleFontsDir(String subtitleFontsDir) {
+        this.subtitleFontsDir = subtitleFontsDir;
     }
 }

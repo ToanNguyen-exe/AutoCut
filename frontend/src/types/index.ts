@@ -56,11 +56,17 @@ export interface JoinedVideoClip {
 
 export interface SegmentsData {
   videoId?: number;
+  version?: number;
   video: string;
   lesson: string;
   mode: string;
   reviewed: boolean;
   segments: Segment[];
+}
+
+export interface RolePermissions {
+  visibility: string[];
+  features: string[];
 }
 
 export interface User {
@@ -69,6 +75,8 @@ export interface User {
   name: string;
   fullName?: string;
   role: string;
+  roleName?: string;
+  permissions?: RolePermissions;
   email: string;
   avatar: string;
   avatarColor: string;

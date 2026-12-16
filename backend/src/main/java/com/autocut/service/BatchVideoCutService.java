@@ -1,6 +1,8 @@
 package com.autocut.service;
 
 import com.autocut.dto.Models.*;
+import com.autocut.subtitle.SubtitleException;
+import com.autocut.subtitle.SubtitleStyle;
 import com.autocut.video.CutResult;
 import com.autocut.video.PathSlugifier;
 import com.autocut.video.VideoCutter;
@@ -14,6 +16,7 @@ import com.fasterxml.jackson.databind.SerializationFeature;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
@@ -68,7 +71,15 @@ public class BatchVideoCutService {
     private final TopicRepository topicRepository;
     private final VideoPartRepository videoPartRepository;
 
+    /** F23: dịch vụ sinh phụ đề cho clip khi burnSubtitles hoặc exportSoftSubtitles bật. */
+    private SubtitleService subtitleService;
+
     private final Map<String, JobState> jobStore = new ConcurrentHashMap<>();
+
+    @Autowired(required = false)
+    public void setSubtitleService(SubtitleService subtitleService) {
+        this.subtitleService = subtitleService;
+    }
 
     public BatchVideoCutService() {
         this(new VideoCutter(new VideoProps()), null, new ConfigService(), new ObjectMapper());
@@ -135,6 +146,11 @@ public class BatchVideoCutService {
         public final String videoName;
         public final double totalDuration;
         public final List<Segment> segments;
+        public final boolean watermark;
+        public final Long videoId;
+        public final boolean burnSubtitles;
+        public final SubtitleStyle subtitleStyle;
+        public final boolean exportSoftSubtitles;
         public volatile CutJobStatus status = CutJobStatus.QUEUED;
         public volatile int current = 0;
         public volatile int total = 0;
@@ -142,6 +158,7 @@ public class BatchVideoCutService {
         public volatile String message = "Đang chờ trong hàng đợi xử lý";
         public volatile String error = null;
         public final List<CutClipInfo> clips = new CopyOnWriteArrayList<>();
+        public final List<Map<String, Object>> warnings = new CopyOnWriteArrayList<>();
         public volatile String chaptersUrl = null;
         public volatile String reportUrl = null;
         public volatile String chaptersPath = null;
@@ -150,13 +167,54 @@ public class BatchVideoCutService {
         public volatile long completedAt = 0;
 
         public JobState(String jobId, String user, String lesson, String videoName, double totalDuration, List<Segment> segments) {
+            this(jobId, user, lesson, videoName, totalDuration, segments, false, null, false, SubtitleStyle.DEFAULT, false);
+        }
+
+        public JobState(String jobId, String user, String lesson, String videoName, double totalDuration,
+                        List<Segment> segments, boolean watermark) {
+            this(jobId, user, lesson, videoName, totalDuration, segments, watermark, null, false, SubtitleStyle.DEFAULT, false);
+        }
+
+        public JobState(
+                String jobId,
+                String user,
+                String lesson,
+                String videoName,
+                double totalDuration,
+                List<Segment> segments,
+                Long videoId,
+                boolean burnSubtitles,
+                SubtitleStyle subtitleStyle,
+                boolean exportSoftSubtitles
+        ) {
+            this(jobId, user, lesson, videoName, totalDuration, segments, false, videoId, burnSubtitles, subtitleStyle, exportSoftSubtitles);
+        }
+
+        public JobState(
+                String jobId,
+                String user,
+                String lesson,
+                String videoName,
+                double totalDuration,
+                List<Segment> segments,
+                boolean watermark,
+                Long videoId,
+                boolean burnSubtitles,
+                SubtitleStyle subtitleStyle,
+                boolean exportSoftSubtitles
+        ) {
             this.jobId = jobId;
             this.user = user;
             this.lesson = lesson;
             this.videoName = videoName;
             this.totalDuration = totalDuration;
             this.segments = segments != null ? segments : Collections.emptyList();
+            this.videoId = videoId;
+            this.burnSubtitles = burnSubtitles;
+            this.subtitleStyle = subtitleStyle != null ? subtitleStyle : SubtitleStyle.DEFAULT;
+            this.exportSoftSubtitles = exportSoftSubtitles;
             this.total = this.segments.size();
+            this.watermark = watermark;
         }
 
         public CutJobResponse toResponse() {
@@ -170,7 +228,8 @@ public class BatchVideoCutService {
                 new ArrayList<>(clips),
                 chaptersUrl,
                 reportUrl,
-                error
+                error,
+                new ArrayList<>(warnings)
             );
         }
     }
@@ -188,6 +247,11 @@ public class BatchVideoCutService {
      * user của người khác là ghi clip vào dự án của họ.
      */
     public CutJobResponse submitCutJob(CutRequestDTO req, String ownerKey) {
+        return submitCutJob(req, ownerKey, false);
+    }
+
+    /** Overload cho phép gắn cờ watermark theo gói cước (F44). */
+    public CutJobResponse submitCutJob(CutRequestDTO req, String ownerKey, boolean watermark) {
         if (req == null) {
             throw new IllegalArgumentException("Yêu cầu cắt video không được để trống");
         }
@@ -203,11 +267,19 @@ public class BatchVideoCutService {
                 : ((req.user() != null && !req.user().isBlank()) ? req.user() : "default_user");
         // F02 FR-7: ghi đè user trong DTO để mọi đường đi sau (clipOutputPath,
         // cutAllClips) đều dùng khoá từ JWT thay vì giá trị client gửi.
-        req = new CutRequestDTO(user, req.lesson(), req.videoName(), req.totalDuration(), req.segments());
+        req = new CutRequestDTO(
+                user, req.lesson(), req.videoName(), req.totalDuration(), req.segments(),
+                req.videoId(), req.burnSubtitles(), req.subtitleStyle(), req.exportSoftSubtitles());
+        if (req.isBurnSubtitles() && !videoCutter.isSubtitlesFilterAvailable()) {
+            throw new SubtitleException(HttpStatus.UNPROCESSABLE_ENTITY, "FFMPEG_NO_LIBASS",
+                    "FFmpeg trên máy chủ không hỗ trợ libass (bộ lọc subtitles) nên không thể ghi cứng phụ đề. Bạn vẫn có thể xuất phụ đề mềm (.srt).");
+        }
         String lesson = (req.lesson() != null && !req.lesson().isBlank()) ? req.lesson() : "lesson_01";
         String jobId = "job_" + System.currentTimeMillis() + "_" + UUID.randomUUID().toString().substring(0, 6);
 
-        JobState state = new JobState(jobId, user, lesson, req.videoName(), req.totalDuration(), req.segments());
+        JobState state = new JobState(
+                jobId, user, lesson, req.videoName(), req.totalDuration(), req.segments(), watermark,
+                req.videoId(), req.isBurnSubtitles(), SubtitleStyle.parse(req.subtitleStyle()), req.isExportSoftSubtitles());
         jobStore.put(jobId, state);
 
         log.info("[BatchVideoCutService] Đã nhận Job #{}: user='{}', lesson='{}', segments={}",
@@ -254,6 +326,16 @@ public class BatchVideoCutService {
             }
 
             int total = state.segments.size();
+            double effectiveDuration = state.totalDuration > 0
+                    ? state.totalDuration
+                    : videoCutter.getOrProbeDuration(sourceFile);
+            List<Sentence> subtitleSentences = (state.burnSubtitles || state.exportSoftSubtitles)
+                    ? resolveSubtitleSentences(state.videoId, state.videoName)
+                    : List.of();
+            com.autocut.subtitle.CueBuildResult prebuiltCues = (!subtitleSentences.isEmpty() && subtitleService != null)
+                    ? subtitleService.buildVideoCues(subtitleSentences)
+                    : null;
+            int totalFastCues = 0;
             for (int i = 0; i < total; i++) {
                 Segment seg = state.segments.get(i);
                 state.current = i + 1;
@@ -268,13 +350,48 @@ public class BatchVideoCutService {
                 String clipFileName = String.format("%02d_%s.mp4", i + 1, safeTopic);
                 File clipOutputFile = outputDir.resolve(clipFileName).toFile();
 
-                CutResult cutRes = videoCutter.cut(
-                    sourceFile,
-                    clipOutputFile,
-                    seg.start(),
-                    seg.end(),
-                    state.totalDuration
-                );
+                Path tempBurnSrt = null;
+                CutResult cutRes;
+                try {
+                    Path burnSrtPath = null;
+                    if (prebuiltCues != null && !prebuiltCues.cues().isEmpty()) {
+                        double[] range = videoCutter.calculatePaddedRange(seg.start(), seg.end(), effectiveDuration);
+                        SubtitleService.ClipSubtitleResult clipSub = subtitleService.clipVideoCues(
+                                prebuiltCues, range[0], range[1], 0.0);
+                        totalFastCues += clipSub.fastCueCount();
+                        if (clipSub.srtContent() != null && !clipSub.srtContent().isBlank()) {
+                            String srtFileName = SubtitleService.replaceExtensionWithSrt(clipFileName);
+                            Path softSrt = outputDir.resolve(srtFileName);
+                            if (state.exportSoftSubtitles) {
+                                Files.writeString(softSrt, clipSub.srtContent(), StandardCharsets.UTF_8);
+                                if (state.burnSubtitles) {
+                                    burnSrtPath = softSrt;
+                                }
+                            } else if (state.burnSubtitles) {
+                                tempBurnSrt = outputDir.resolve(".burn_" + srtFileName);
+                                Files.writeString(tempBurnSrt, clipSub.srtContent(), StandardCharsets.UTF_8);
+                                burnSrtPath = tempBurnSrt;
+                            }
+                        }
+                    }
+                    if (burnSrtPath != null) {
+                        cutRes = state.watermark
+                                ? videoCutter.cutWithWatermark(sourceFile, clipOutputFile, seg.start(), seg.end(),
+                                        effectiveDuration, burnSrtPath, state.subtitleStyle)
+                                : videoCutter.cut(sourceFile, clipOutputFile, seg.start(), seg.end(),
+                                        effectiveDuration, burnSrtPath, state.subtitleStyle);
+                    } else {
+                        cutRes = state.watermark
+                                ? videoCutter.cutWithWatermark(sourceFile, clipOutputFile, seg.start(), seg.end(), effectiveDuration)
+                                : videoCutter.cut(sourceFile, clipOutputFile, seg.start(), seg.end(), effectiveDuration);
+                    }
+                } finally {
+                    if (tempBurnSrt != null) {
+                        try { Files.deleteIfExists(tempBurnSrt); } catch (IOException ex) {
+                            log.debug("Không xoá được tệp phụ đề tạm {}: {}", tempBurnSrt.getFileName(), ex.getMessage());
+                        }
+                    }
+                }
 
                 if (cutRes.success()) {
                     String r2Url = null;
@@ -307,6 +424,13 @@ public class BatchVideoCutService {
                 }
 
                 state.percent = (int) Math.round(((double) (i + 1) / total) * 90.0);
+            }
+
+            if (totalFastCues > 0) {
+                state.warnings.add(Map.of(
+                        "code", "SUBTITLE_FAST_CUES",
+                        "message", "Có " + totalFastCues + " dòng phụ đề vượt 20 ký tự/giây"
+                ));
             }
 
             // Sinh 2 tệp hồ sơ xuất xưởng (Mục 4 SV1 & Chuẩn B10)
@@ -439,6 +563,15 @@ public class BatchVideoCutService {
                                   Long videoId,
                                   BooleanSupplier isCancelled,
                                   ProgressSink progress) throws Exception {
+        return cutAllClips(request, sourceFile, videoId, isCancelled, progress, false);
+    }
+
+    public CutOutcome cutAllClips(CutRequestDTO request,
+                                  File sourceFile,
+                                  Long videoId,
+                                  BooleanSupplier isCancelled,
+                                  ProgressSink progress,
+                                  boolean watermark) throws Exception {
         List<Segment> segments = request.segments();
         int total = segments.size();
         if (total == 0) {
@@ -447,8 +580,27 @@ public class BatchVideoCutService {
 
         CutClipInfo[] ordered = new CutClipInfo[total];
         AtomicInteger finished = new AtomicInteger();
+        AtomicInteger totalFastCues = new AtomicInteger();
         AtomicReference<Exception> firstFailure = new AtomicReference<>();
         AtomicBoolean cancelled = new AtomicBoolean(false);
+
+        boolean wantBurn = request.isBurnSubtitles();
+        boolean wantSoft = request.isExportSoftSubtitles();
+        SubtitleStyle subtitleStyle = SubtitleStyle.parse(request.subtitleStyle());
+        if (wantBurn && !videoCutter.isSubtitlesFilterAvailable()) {
+            throw new SubtitleException(HttpStatus.UNPROCESSABLE_ENTITY, "FFMPEG_NO_LIBASS",
+                    "FFmpeg trên máy chủ không hỗ trợ libass (bộ lọc subtitles) nên không thể ghi cứng phụ đề. Bạn vẫn có thể xuất phụ đề mềm (.srt).");
+        }
+        Long effectiveVideoId = videoId != null ? videoId : request.videoId();
+        final double effectiveDuration = request.totalDuration() > 0
+                ? request.totalDuration()
+                : videoCutter.getOrProbeDuration(sourceFile);
+        List<Sentence> subtitleSentences = (wantBurn || wantSoft)
+                ? resolveSubtitleSentences(effectiveVideoId, request.videoName())
+                : List.of();
+        com.autocut.subtitle.CueBuildResult prebuiltCues = (!subtitleSentences.isEmpty() && subtitleService != null)
+                ? subtitleService.buildVideoCues(subtitleSentences)
+                : null;
 
         Runnable[] tasks = new Runnable[total];
         for (int i = 0; i < total; i++) {
@@ -462,9 +614,45 @@ public class BatchVideoCutService {
                     cancelled.set(true);
                     return;
                 }
+                Path tempBurnSrt = null;
                 try {
                     Path outputPath = clipOutputPath(request, idx + 1, seg);
-                    CutResult cutRes = cutOneClip(sourceFile, outputPath, seg, request.totalDuration());
+                    Files.createDirectories(outputPath.getParent());
+
+                    Path burnSrtPath = null;
+                    if (prebuiltCues != null && !prebuiltCues.cues().isEmpty()) {
+                        double[] range = videoCutter.calculatePaddedRange(seg.start(), seg.end(), effectiveDuration);
+                        SubtitleService.ClipSubtitleResult clipSub = subtitleService.clipVideoCues(
+                                prebuiltCues, range[0], range[1], 0.0);
+                        totalFastCues.addAndGet(clipSub.fastCueCount());
+                        if (clipSub.srtContent() != null && !clipSub.srtContent().isBlank()) {
+                            String srtFileName = SubtitleService.replaceExtensionWithSrt(outputPath.getFileName().toString());
+                            Path softSrtPath = outputPath.resolveSibling(srtFileName);
+                            if (wantSoft) {
+                                Files.writeString(softSrtPath, clipSub.srtContent(), StandardCharsets.UTF_8);
+                                if (wantBurn) {
+                                    burnSrtPath = softSrtPath;
+                                }
+                            } else if (wantBurn) {
+                                tempBurnSrt = outputPath.resolveSibling(".burn_" + srtFileName);
+                                Files.writeString(tempBurnSrt, clipSub.srtContent(), StandardCharsets.UTF_8);
+                                burnSrtPath = tempBurnSrt;
+                            }
+                        }
+                    }
+
+                    CutResult cutRes;
+                    if (burnSrtPath != null) {
+                        cutRes = watermark
+                                ? videoCutter.cutWithWatermark(sourceFile, outputPath.toFile(), seg.start(), seg.end(),
+                                        effectiveDuration, burnSrtPath, subtitleStyle)
+                                : videoCutter.cut(sourceFile, outputPath.toFile(), seg.start(), seg.end(),
+                                        effectiveDuration, burnSrtPath, subtitleStyle);
+                    } else {
+                        cutRes = watermark
+                                ? cutOneClip(sourceFile, outputPath, seg, effectiveDuration, true)
+                                : cutOneClip(sourceFile, outputPath, seg, effectiveDuration);
+                    }
                     if (!cutRes.success()) {
                         // Lỗi tạm thời (đĩa đầy, ffmpeg bận) — JobWorker sẽ thử lại.
                         firstFailure.compareAndSet(null, new CutClipException("CUT_FAILED",
@@ -505,6 +693,14 @@ public class BatchVideoCutService {
                 } catch (Exception ex) {
                     firstFailure.compareAndSet(null, new CutClipException("CUT_FAILED",
                             "Không cắt được phân đoạn " + (idx + 1) + ": " + ex.getMessage(), ex));
+                } finally {
+                    if (tempBurnSrt != null) {
+                        try {
+                            Files.deleteIfExists(tempBurnSrt);
+                        } catch (IOException ex) {
+                            log.debug("Không xoá được tệp phụ đề tạm {}: {}", tempBurnSrt.getFileName(), ex.getMessage());
+                        }
+                    }
                 }
             };
         }
@@ -522,7 +718,26 @@ public class BatchVideoCutService {
                 clips.add(clip);
             }
         }
-        return new CutOutcome(clips, cancelled.get());
+        List<Map<String, Object>> warnings = new ArrayList<>();
+        int fastCues = totalFastCues.get();
+        if (fastCues > 0) {
+            warnings.add(Map.of(
+                    "code", "SUBTITLE_FAST_CUES",
+                    "message", "Có " + fastCues + " dòng phụ đề vượt 20 ký tự/giây"
+            ));
+        }
+        return new CutOutcome(clips, cancelled.get(), warnings);
+    }
+
+    private List<Sentence> resolveSubtitleSentences(Long videoId, String videoName) {
+        if (subtitleService == null) {
+            return List.of();
+        }
+        TranscriptDTO dto = videoId != null ? subtitleService.loadTranscriptForVideoId(videoId) : null;
+        if (dto == null || dto.sentences() == null || dto.sentences().isEmpty()) {
+            dto = subtitleService.loadTranscriptFromDisk(null, videoName);
+        }
+        return (dto != null && dto.sentences() != null) ? dto.sentences() : List.of();
     }
 
     /**
@@ -562,8 +777,12 @@ public class BatchVideoCutService {
         void report(int percent, String message);
     }
 
-    /** Kết quả một lượt cắt: clip theo đúng thứ tự phân đoạn, và cờ người dùng đã huỷ. */
-    public record CutOutcome(List<CutClipInfo> clips, boolean cancelled) { }
+    /** Kết quả một lượt cắt: clip theo đúng thứ tự phân đoạn, cờ huỷ và danh sách cảnh báo (F23). */
+    public record CutOutcome(List<CutClipInfo> clips, boolean cancelled, List<Map<String, Object>> warnings) {
+        public CutOutcome(List<CutClipInfo> clips, boolean cancelled) {
+            this(clips, cancelled, List.of());
+        }
+    }
 
     /**
      * Đường dẫn tệp đầu ra cho một clip — dùng chung cho cả luồng batch cũ và
@@ -588,8 +807,15 @@ public class BatchVideoCutService {
      */
     public CutResult cutOneClip(File sourceFile, Path outputPath, Segment seg, double totalDuration)
             throws IOException, InterruptedException {
+        return cutOneClip(sourceFile, outputPath, seg, totalDuration, false);
+    }
+
+    public CutResult cutOneClip(File sourceFile, Path outputPath, Segment seg, double totalDuration, boolean watermark)
+            throws IOException, InterruptedException {
         Files.createDirectories(outputPath.getParent());
-        return videoCutter.cut(sourceFile, outputPath.toFile(), seg.start(), seg.end(), totalDuration);
+        return watermark
+                ? videoCutter.cutWithWatermark(sourceFile, outputPath.toFile(), seg.start(), seg.end(), totalDuration)
+                : videoCutter.cut(sourceFile, outputPath.toFile(), seg.start(), seg.end(), totalDuration);
     }
 
     /**
