@@ -59,6 +59,16 @@ public class HighlightService {
             VideoRepository videoRepository,
             TranscriptRepository transcriptRepository,
             ConfigService configService,
+            VideoCutter videoCutter,
+            VideoConcat videoConcat) {
+        this(videoHighlightRepository, videoRepository, transcriptRepository, configService, new ObjectMapper(), videoCutter, videoConcat);
+    }
+
+    public HighlightService(
+            VideoHighlightRepository videoHighlightRepository,
+            VideoRepository videoRepository,
+            TranscriptRepository transcriptRepository,
+            ConfigService configService,
             ObjectMapper objectMapper,
             VideoCutter videoCutter,
             VideoConcat videoConcat) {
@@ -66,7 +76,7 @@ public class HighlightService {
         this.videoRepository = videoRepository;
         this.transcriptRepository = transcriptRepository;
         this.configService = configService;
-        this.objectMapper = objectMapper;
+        this.objectMapper = objectMapper != null ? objectMapper : new ObjectMapper();
         this.videoCutter = videoCutter;
         this.videoConcat = videoConcat;
     }
