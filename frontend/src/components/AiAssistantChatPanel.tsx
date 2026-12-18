@@ -76,6 +76,8 @@ interface AiAssistantChatPanelProps {
   /** F06 — số giây còn phải chờ sau khi bị 429; nút Phân tích AI bị khoá tới khi hết. */
   rateLimitWaitSeconds?: number;
   canUndo?: boolean;
+  canUseChat?: boolean;
+  canEditSegments?: boolean;
   onAnalyzeAI?: () => void;
   onReAnalyzeAI?: () => void;
   onApplySegments?: (
@@ -109,6 +111,8 @@ export const AiAssistantChatPanel: React.FC<AiAssistantChatPanelProps> = ({
   isAnalyzing = false,
   rateLimitWaitSeconds = 0,
   canUndo = false,
+  canUseChat = true,
+  canEditSegments = true,
   onAnalyzeAI,
   onReAnalyzeAI,
   onApplySegments,
@@ -286,7 +290,7 @@ export const AiAssistantChatPanel: React.FC<AiAssistantChatPanelProps> = ({
   const currentSegmentsFingerprint = buildSegmentsFingerprint(segments);
 
   const handleConfirmProposal = (msgId: string) => {
-    if (isLoading) return;
+    if (isLoading || !canEditSegments) return;
     const target = messages.find((m) => m.id === msgId);
     if (!target || target.proposalStatus !== "pending" || !target.proposedActions?.length) {
       return;
@@ -985,15 +989,21 @@ export const AiAssistantChatPanel: React.FC<AiAssistantChatPanelProps> = ({
 
                     {msg.proposalStatus === "pending" && (msg.requiresConfirmation ?? true) && (
                       <div className="flex flex-wrap items-center gap-2 pt-0.5">
-                        <button
-                          type="button"
-                          onClick={() => handleConfirmProposal(msg.id)}
-                          disabled={isLoading}
-                          className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
-                        >
-                          <Check className="w-3.5 h-3.5" />
-                          <span>Xác nhận thực hiện</span>
-                        </button>
+                        {canEditSegments ? (
+                          <button
+                            type="button"
+                            onClick={() => handleConfirmProposal(msg.id)}
+                            disabled={isLoading}
+                            className="inline-flex items-center gap-1.5 text-xs font-bold px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-2xs transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>Xác nhận thực hiện</span>
+                          </button>
+                        ) : (
+                          <span className="text-[11px] font-medium text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 px-2.5 py-1 rounded-lg">
+                            Vai trò chưa được cấp quyền sửa phân đoạn
+                          </span>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleCancelProposal(msg.id)}
@@ -1053,24 +1063,24 @@ export const AiAssistantChatPanel: React.FC<AiAssistantChatPanelProps> = ({
           <button
             type="button"
             onClick={handleSuggestMerge}
-            disabled={isLoading}
-            className="text-xs sm:text-[13px] font-bold px-3.5 py-2 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 shadow-2xs hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition cursor-pointer disabled:opacity-50"
+            disabled={isLoading || !canUseChat}
+            className="text-xs sm:text-[13px] font-bold px-3.5 py-2 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 shadow-2xs hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Gợi ý gộp đoạn ngắn
           </button>
           <button
             type="button"
             onClick={handleSuggestSplit}
-            disabled={isLoading}
-            className="text-xs sm:text-[13px] font-bold px-3.5 py-2 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 shadow-2xs hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition cursor-pointer disabled:opacity-50"
+            disabled={isLoading || !canUseChat}
+            className="text-xs sm:text-[13px] font-bold px-3.5 py-2 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 shadow-2xs hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Gợi ý tách đoạn hiện tại
           </button>
           <button
             type="button"
             onClick={handleSummarizeVideo}
-            disabled={isLoading}
-            className="text-xs sm:text-[13px] font-bold px-3.5 py-2 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 shadow-2xs hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition cursor-pointer disabled:opacity-50"
+            disabled={isLoading || !canUseChat}
+            className="text-xs sm:text-[13px] font-bold px-3.5 py-2 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 shadow-2xs hover:border-indigo-400 hover:text-indigo-600 dark:hover:text-indigo-300 transition cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             Tóm tắt video
           </button>
@@ -1080,22 +1090,33 @@ export const AiAssistantChatPanel: React.FC<AiAssistantChatPanelProps> = ({
       </div>
 
       {/* Input Form at Bottom */}
-      <div className="p-3.5 border-t border-slate-200/80 dark:border-white/10 bg-white/60 dark:bg-black/40 backdrop-blur-md shrink-0">
+      <div className="p-3.5 border-t border-slate-200/80 dark:border-white/10 bg-white/60 dark:bg-black/40 backdrop-blur-md shrink-0 space-y-2">
+        {!canUseChat && (
+          <div className="px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+            Vai trò hiện tại chỉ được xem bảng Trợ lý AI, chưa được cấp quyền gửi yêu cầu.
+          </div>
+        )}
         <form
-          onSubmit={handleSendMessage}
+          onSubmit={(e) => {
+            if (!canUseChat) {
+              e.preventDefault();
+              return;
+            }
+            handleSendMessage(e);
+          }}
           className="flex items-center gap-2.5 bg-white/90 dark:bg-white/10 border border-slate-200/80 dark:border-white/10 rounded-2xl px-3.5 py-2 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-100 dark:focus-within:ring-indigo-900/50 transition"
         >
           <input
             type="text"
             value={inputText}
             onChange={(e) => setInputText(e.target.value)}
-            disabled={isLoading}
-            placeholder="Hỏi Trợ lý AI về video..."
+            disabled={isLoading || !canUseChat}
+            placeholder={canUseChat ? "Hỏi Trợ lý AI về video..." : "Vai trò chưa được cấp quyền chat AI"}
             className="flex-1 text-[15px] sm:text-base bg-transparent outline-none text-slate-800 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 py-1.5 disabled:opacity-50"
           />
           <button
             type="submit"
-            disabled={!inputText.trim() || isLoading}
+            disabled={!inputText.trim() || isLoading || !canUseChat}
             className="w-10 h-10 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white flex items-center justify-center transition disabled:opacity-40 disabled:cursor-not-allowed shadow-xs shrink-0 cursor-pointer"
             title="Gửi yêu cầu (Enter)"
           >

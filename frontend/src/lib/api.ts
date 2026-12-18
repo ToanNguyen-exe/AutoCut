@@ -1,5 +1,6 @@
 import type { SegmentsData, Segment, TranscriptData } from "@/types";
-import { API_BASE, apiFetch, getAccessToken, requestAuthTicket } from "./http.ts";
+import { API_BASE, BACKEND_ORIGIN, apiFetch, getAccessToken, requestAuthTicket } from "./http.ts";
+import type { SubtitleFormat, SubtitleStyle } from "./subtitles.ts";
 
 export { API_BASE };
 
@@ -257,6 +258,13 @@ export interface RenderedClipItem {
   sizeBytes: number;
   executionMs: number;
   path: string;
+  subtitleFile?: string;
+  subtitlePath?: string;
+}
+
+export interface RenderWarningItem {
+  code: string;
+  message: string;
 }
 
 export interface RenderResponse {
@@ -269,6 +277,73 @@ export interface RenderResponse {
   outputDirectory?: string;
   lesson?: string;
   engine?: string;
+  warnings?: RenderWarningItem[];
+}
+
+/**
+ * Tải phụ đề SRT hoặc VTT cho toàn bộ video gốc từ Backend (GET /api/v1/videos/{videoId}/subtitles).
+ * Dùng apiFetch để gửi kèm JWT header (thẻ <track> không gửi được Authorization header).
+ */
+export async function fetchVideoSubtitles(
+  videoId: number | string,
+  format: SubtitleFormat = "vtt"
+): Promise<ApiResponse<string>> {
+  try {
+    const res = await apiFetch(
+      `${BACKEND_ORIGIN}/api/v1/videos/${encodeURIComponent(String(videoId))}/subtitles?format=${encodeURIComponent(format)}`,
+      {
+        method: "GET",
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) {
+      return {
+        error: `HTTP ${res.status}`,
+        source: "api",
+        status: res.status,
+      };
+    }
+    const text = await res.text();
+    return { data: text, source: "api", status: res.status };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Không thể tải phụ đề từ máy chủ",
+      source: "fallback",
+    };
+  }
+}
+
+/**
+ * Tải phụ đề SRT hoặc VTT theo phân đoạn clip (GET /api/v1/topics/{topicId}/subtitles).
+ */
+export async function fetchTopicSubtitles(
+  topicId: number | string,
+  format: SubtitleFormat = "srt",
+  part = 1
+): Promise<ApiResponse<string>> {
+  try {
+    const res = await apiFetch(
+      `${BACKEND_ORIGIN}/api/v1/topics/${encodeURIComponent(String(topicId))}/subtitles?format=${encodeURIComponent(format)}&part=${encodeURIComponent(String(part))}`,
+      {
+        method: "GET",
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) {
+      return {
+        error: `HTTP ${res.status}`,
+        source: "api",
+        status: res.status,
+      };
+    }
+    const text = await res.text();
+    return { data: text, source: "api", status: res.status };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Không thể tải phụ đề clip",
+      source: "fallback",
+    };
+  }
 }
 
 export function normalizeClipPath(filePath: string, lesson?: string): string {
@@ -321,7 +396,8 @@ export async function resolveProtectedDownloadClipUrl(
   const clean = normalizeClipPath(filePath, lesson);
   if (!clean) return "";
   const ticket = await requestAuthTicket("DOWNLOAD", clean);
-  return getDownloadClipUrl(filePath, lesson, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadClipUrl(filePath, lesson, ticket);
 }
 
 /**
@@ -359,7 +435,8 @@ export async function resolveProtectedPreviewClipUrl(
   const clean = normalizeClipPath(filePath, lesson);
   if (!clean) return "";
   const ticket = await requestAuthTicket("DOWNLOAD", clean);
-  return getPreviewClipUrl(filePath, lesson, ticket || undefined);
+  if (!ticket) return "";
+  return getPreviewClipUrl(filePath, lesson, ticket);
 }
 
 export async function resolveProtectedDownloadZipUrl(
@@ -368,7 +445,8 @@ export async function resolveProtectedDownloadZipUrl(
 ): Promise<string> {
   const cleanLesson = (lesson || "clips").trim();
   const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
-  return getDownloadZipUrl(cleanLesson, user, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadZipUrl(cleanLesson, user, ticket);
 }
 
 export function getDownloadSelectedZipUrl(
@@ -394,7 +472,8 @@ export async function resolveProtectedDownloadSelectedZipUrl(
 ): Promise<string> {
   const cleanLesson = (lesson || "clips").trim();
   const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
-  return getDownloadSelectedZipUrl(cleanLesson, paths, user, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadSelectedZipUrl(cleanLesson, paths, user, ticket);
 }
 
 export async function resolveProtectedStreamUrl(
@@ -449,6 +528,10 @@ export type RenderSegmentsRequest = SegmentsData & {
   videoUrl?: string;
   user?: string;
   autoConcat?: boolean;
+  burnSubtitles?: boolean;
+  subtitleStyle?: SubtitleStyle;
+  exportSoftSubtitles?: boolean;
+  transcript?: TranscriptData;
   segments: Array<Segment & { videoName?: string; videoUrl?: string; videoHash?: string }>;
 };
 
@@ -532,6 +615,7 @@ export async function submitRenderSegments(
       outputDirectory?: string;
       lesson?: string;
       engine?: string;
+      warnings?: RenderWarningItem[];
     }>(rawJson);
 
     return {
@@ -544,6 +628,7 @@ export async function submitRenderSegments(
       outputDirectory: json.outputDirectory,
       lesson: json.lesson,
       engine: json.engine,
+      warnings: json.warnings,
     };
   } catch (err) {
     return {
@@ -1049,6 +1134,7 @@ export interface SaveProjectPayload {
   videoUrl?: string;
   duration?: number;
   segments: unknown[];
+  transcript?: TranscriptData;
   [key: string]: unknown;
 }
 
