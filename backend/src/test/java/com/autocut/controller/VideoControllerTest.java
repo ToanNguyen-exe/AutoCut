@@ -887,7 +887,7 @@ class VideoControllerTest {
 
         Map<String, Object> statusBody = null;
         for (int i = 0; i < 30; i++) {
-            ResponseEntity<?> statusRes = mockController.getExportJobStatus(jobId);
+            ResponseEntity<?> statusRes = mockController.getExportJobStatus(p(7004L), jobId);
             Assertions.assertEquals(HttpStatus.OK, statusRes.getStatusCode());
             @SuppressWarnings("unchecked")
             Map<String, Object> body = (Map<String, Object>) statusRes.getBody();
@@ -905,7 +905,7 @@ class VideoControllerTest {
         Assertions.assertNotNull(result);
         Assertions.assertEquals(1, result.get("totalRendered"));
 
-        ResponseEntity<?> notFound = mockController.getExportJobStatus("non-existent-job-id");
+        ResponseEntity<?> notFound = mockController.getExportJobStatus(p(7004L), "non-existent-job-id");
         Assertions.assertEquals(HttpStatus.NOT_FOUND, notFound.getStatusCode());
     }
 

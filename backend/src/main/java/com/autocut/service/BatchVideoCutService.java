@@ -302,6 +302,24 @@ public class BatchVideoCutService {
     }
 
     /**
+     * F02: job có thuộc về khoá chủ sở hữu này không.
+     *
+     * <p>Dùng để chặn đọc chéo trạng thái job. So sánh trên khoá đã chuẩn hoá vì
+     * {@code state.user} được ghi qua {@code sanitizeToSafeSlug}, còn khoá từ JWT
+     * là số nguyên dạng chuỗi.
+     */
+    public boolean isJobOwnedBy(String jobId, String ownerKey) {
+        if (jobId == null || jobId.isBlank() || ownerKey == null || ownerKey.isBlank()) {
+            return false;
+        }
+        JobState state = jobStore.get(jobId);
+        if (state == null || state.user == null) {
+            return false;
+        }
+        return sanitizeToSafeSlug(state.user).equals(sanitizeToSafeSlug(ownerKey));
+    }
+
+    /**
      * Tiến trình thực thi cắt video nền.
      */
     void executeJob(JobState state) {

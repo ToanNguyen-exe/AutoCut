@@ -90,6 +90,13 @@ public class SecurityConfig {
                         // F02/F23/AD-5: tài nguyên v1 theo video/topic (access, subtitles...) bắt buộc
                         // xác thực ngay tại SecurityFilterChain để request ẩn danh nhận 401 AUTH_REQUIRED.
                         .requestMatchers("/api/v1/videos/**", "/api/v1/topics/**").authenticated()
+                        // F02 AD-2: hai endpoint thăm dò job phải đòi đăng nhập ngay tại
+                        // filter chain. Trước đây chúng rơi vào anyRequest().permitAll(),
+                        // nên ai biết jobId là đọc được trạng thái job của người khác.
+                        // Không chặn cả /api/video/** vì F06 cho guest dùng /analyze,
+                        // /render với hạn mức riêng.
+                        .requestMatchers("/api/video/cut/status", "/api/video/export-status/**")
+                        .authenticated()
                         // F06: phần còn lại mở cho cả người chưa đăng nhập. Hàng rào giới hạn
                         // nằm ở RateLimitFilter với bảng riêng cho guest (analyze 1/ngày,
                         // render 2/ngày) — chặt hơn hẳn user đã đăng nhập.
