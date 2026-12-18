@@ -2207,7 +2207,7 @@ public class VideoController {
         final Long allowedVideoId = verifiedVideoId;
         final com.autocut.auth.AuthPrincipal caller = principal;
         if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey, caller, allowedVideoId, watermark));
+            return submitAsyncExport(ownerKey, () -> executeRenderSegments(payload, ownerKey, caller, allowedVideoId, watermark));
         }
         return executeRenderSegments(payload, ownerKey, caller, allowedVideoId, watermark);
     }
@@ -3006,9 +3006,20 @@ public class VideoController {
      * API Thăm dò trạng thái tiến trình cắt video theo jobId (Thẻ 3.3).
      */
     @GetMapping("/cut/status")
-    public ResponseEntity<?> getCutJobStatus(@RequestParam("jobId") String jobId) {
+    public ResponseEntity<?> getCutJobStatus(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal
+            com.autocut.auth.AuthPrincipal principal,
+            @RequestParam("jobId") String jobId) {
+        // F02 AD-2: chỉ chủ job mới đọc được. Trước đây ai biết jobId là xem được
+        // trạng thái job của người khác, kèm đường dẫn clip và chapters/report URL.
+        // Không phải chủ thì trả cùng một mã 404 để không lộ jobId nào tồn tại.
         CutJobResponse response = batchVideoCutService.getJobStatus(jobId);
         if (response == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Không tìm thấy tác vụ với mã: " + jobId));
+        }
+        String ownerKey = ownerFolderKey(principal);
+        if (!batchVideoCutService.isJobOwnedBy(jobId, ownerKey)) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("error", "Không tìm thấy tác vụ với mã: " + jobId));
         }
@@ -3318,7 +3329,7 @@ public class VideoController {
         String ownerKey = ownerFolderKey(principal);
         final boolean watermark = requiresWatermark(principal);
         if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeMergeSelectedClips(payload, ownerKey, watermark));
+            return submitAsyncExport(ownerKey, () -> executeMergeSelectedClips(payload, ownerKey, watermark));
         }
         return executeMergeSelectedClips(payload, ownerKey, watermark);
     }
@@ -3328,22 +3339,33 @@ public class VideoController {
     }
 
     @GetMapping("/export-status/{jobId}")
-    public ResponseEntity<?> getExportJobStatus(@PathVariable String jobId) {
+    public ResponseEntity<?> getExportJobStatus(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal
+            com.autocut.auth.AuthPrincipal principal,
+            @PathVariable String jobId) {
         Map<String, Object> job = exportJobs.get(jobId);
-        if (job == null) {
+        // F02 AD-2: không phải chủ job thì trả cùng một mã 404, để không lộ jobId nào tồn tại.
+        if (job == null || !ownerFolderKey(principal).equals(String.valueOf(job.get("_ownerKey")))) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
                     "status", "ERROR",
                     "error", "Không tìm thấy tiến trình export: " + jobId
             ));
         }
-        return ResponseEntity.ok(job);
+        // Bỏ khoá nội bộ trước khi trả ra ngoài.
+        Map<String, Object> publicJob = new LinkedHashMap<>(job);
+        publicJob.remove("_ownerKey");
+        return ResponseEntity.ok(publicJob);
     }
 
-    private ResponseEntity<?> submitAsyncExport(Supplier<ResponseEntity<?>> task) {
+    // package-private để test cùng package dựng được job export thật.
+    ResponseEntity<?> submitAsyncExport(String ownerKey, Supplier<ResponseEntity<?>> task) {
         String jobId = UUID.randomUUID().toString();
         Map<String, Object> initial = new LinkedHashMap<>();
         initial.put("jobId", jobId);
         initial.put("status", "PROCESSING");
+        // F02 AD-2: ghi chủ job ngay khi tạo. Không có khoá này thì /export-status
+        // không phân biệt được ai được đọc, và mọi job export đều đọc chéo được.
+        initial.put("_ownerKey", ownerKey);
         exportJobs.put(jobId, initial);
 
         exportExecutor.submit(() -> {
@@ -3351,6 +3373,7 @@ public class VideoController {
                 ResponseEntity<?> res = task.get();
                 Map<String, Object> done = new LinkedHashMap<>();
                 done.put("jobId", jobId);
+                done.put("_ownerKey", ownerKey);
                 Object body = res.getBody();
                 if (res.getStatusCode().is2xxSuccessful()) {
                     done.put("status", "COMPLETED");
@@ -3368,6 +3391,7 @@ public class VideoController {
                 log.error("Lỗi tiến trình export bất đồng bộ {}: {}", jobId, e.getMessage(), e);
                 Map<String, Object> failed = new LinkedHashMap<>();
                 failed.put("jobId", jobId);
+                failed.put("_ownerKey", ownerKey);
                 failed.put("status", "ERROR");
                 failed.put("error", e.getMessage() != null ? e.getMessage() : "Lỗi máy chủ khi export");
                 exportJobs.put(jobId, failed);
