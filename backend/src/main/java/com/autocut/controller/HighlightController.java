@@ -5,11 +5,17 @@ import com.autocut.auth.AuthPrincipal;
 import com.autocut.auth.Permission;
 import com.autocut.entity.VideoHighlightEntity;
 import com.autocut.service.HighlightService;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.web.bind.annotation.*;
 
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -115,6 +121,36 @@ public class HighlightController {
                 ? String.valueOf(body.get("outputName"))
                 : "highlight_reel.mp4";
         return ResponseEntity.ok(highlightService.exportHighlightReel(videoId, outputName));
+    }
+
+    /**
+     * Tải tệp Highlight Reel đã xuất.
+     *
+     * <p>Trước đây export chỉ trả đường dẫn tuyệt đối trên server, không có endpoint
+     * tải về — người dùng bấm "Xuất" thấy thông báo thành công nhưng không nhận được
+     * tệp nào. Đây là đường duy nhất để lấy tệp ra.
+     */
+    @GetMapping("/export/download")
+    public ResponseEntity<?> downloadExport(
+            @AuthenticationPrincipal AuthPrincipal principal,
+            @PathVariable("videoId") Long videoId,
+            @RequestParam(value = "fileName", required = false) String fileName) {
+        accessService.require(principal, videoId, Permission.VIEW);
+        Path file = highlightService.resolveExportFile(videoId, fileName);
+
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.parseMediaType("video/mp4"));
+        headers.setContentDisposition(ContentDisposition.attachment()
+                .filename(file.getFileName().toString(), StandardCharsets.UTF_8)
+                .build());
+        try {
+            headers.setContentLength(Files.size(file));
+            return new ResponseEntity<>(new org.springframework.core.io.FileSystemResource(file), headers, HttpStatus.OK);
+        } catch (java.io.IOException e) {
+            throw new com.autocut.auth.AuthException(
+                    HttpStatus.INTERNAL_SERVER_ERROR, "HIGHLIGHT_EXPORT_READ_FAILED",
+                    "Không đọc được tệp Highlight Reel.");
+        }
     }
 
     private static Map<String, Object> toDto(VideoHighlightEntity entity) {
