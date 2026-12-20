@@ -1,5 +1,6 @@
 import type { SegmentsData, Segment, TranscriptData, VideoHighlight } from "@/types";
-import { API_BASE, BACKEND_ORIGIN, apiFetch, requestAuthTicket } from "./http.ts";
+import { API_BASE, BACKEND_ORIGIN, apiFetch, getAccessToken, requestAuthTicket } from "./http.ts";
+import type { SubtitleFormat, SubtitleStyle } from "./subtitles.ts";
 
 export { API_BASE, BACKEND_ORIGIN };
 
@@ -202,11 +203,68 @@ export async function fetchConfig(): Promise<ApiResponse<Record<string, unknown>
   }
 }
 
+export interface VideoPeaksResponse {
+  lesson?: string;
+  sampleRate?: number;
+  peaksPerSecond?: number;
+  duration?: number;
+  peaks: number[];
+}
+
+/**
+ * Lấy dữ liệu sóng âm thật (peaks.json) từ Backend (GET /api/video/peaks)
+ */
+export async function fetchVideoPeaks(
+  lesson: string,
+  user = "admin",
+  videoName?: string
+): Promise<ApiResponse<VideoPeaksResponse>> {
+  try {
+    const params = new URLSearchParams({ lesson, user });
+    if (videoName && videoName.trim()) {
+      params.set("video", videoName.trim());
+    }
+    const res = await apiFetch(`${API_BASE}/peaks?${params.toString()}`, {
+      method: "GET",
+      cache: "no-store",
+    });
+    if (res.status === 401 || res.status === 403) {
+      // F02: /peaks chỉ trả dữ liệu của chính chủ. Chưa đăng nhập thì báo rõ,
+      // không im lặng trả mảng rỗng khiến thanh sóng âm trông như "không có tiếng".
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: { message?: string };
+      };
+      return {
+        error: body.error?.message || "Cần đăng nhập để xem sóng âm.",
+        source: "api",
+        status: res.status,
+      };
+    }
+    if (!res.ok) {
+      throw new Error(`HTTP error ${res.status}: ${res.statusText}`);
+    }
+    const data: VideoPeaksResponse = await res.json();
+    return { data, source: "api" };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Không thể tải dữ liệu sóng âm",
+      source: "fallback",
+    };
+  }
+}
+
 export interface RenderedClipItem {
   file: string;
   sizeBytes: number;
   executionMs: number;
   path: string;
+  subtitleFile?: string;
+  subtitlePath?: string;
+}
+
+export interface RenderWarningItem {
+  code: string;
+  message: string;
 }
 
 export interface RenderResponse {
@@ -219,6 +277,73 @@ export interface RenderResponse {
   outputDirectory?: string;
   lesson?: string;
   engine?: string;
+  warnings?: RenderWarningItem[];
+}
+
+/**
+ * Tải phụ đề SRT hoặc VTT cho toàn bộ video gốc từ Backend (GET /api/v1/videos/{videoId}/subtitles).
+ * Dùng apiFetch để gửi kèm JWT header (thẻ <track> không gửi được Authorization header).
+ */
+export async function fetchVideoSubtitles(
+  videoId: number | string,
+  format: SubtitleFormat = "vtt"
+): Promise<ApiResponse<string>> {
+  try {
+    const res = await apiFetch(
+      `${BACKEND_ORIGIN}/api/v1/videos/${encodeURIComponent(String(videoId))}/subtitles?format=${encodeURIComponent(format)}`,
+      {
+        method: "GET",
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) {
+      return {
+        error: `HTTP ${res.status}`,
+        source: "api",
+        status: res.status,
+      };
+    }
+    const text = await res.text();
+    return { data: text, source: "api", status: res.status };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Không thể tải phụ đề từ máy chủ",
+      source: "fallback",
+    };
+  }
+}
+
+/**
+ * Tải phụ đề SRT hoặc VTT theo phân đoạn clip (GET /api/v1/topics/{topicId}/subtitles).
+ */
+export async function fetchTopicSubtitles(
+  topicId: number | string,
+  format: SubtitleFormat = "srt",
+  part = 1
+): Promise<ApiResponse<string>> {
+  try {
+    const res = await apiFetch(
+      `${BACKEND_ORIGIN}/api/v1/topics/${encodeURIComponent(String(topicId))}/subtitles?format=${encodeURIComponent(format)}&part=${encodeURIComponent(String(part))}`,
+      {
+        method: "GET",
+        cache: "no-store",
+      }
+    );
+    if (!res.ok) {
+      return {
+        error: `HTTP ${res.status}`,
+        source: "api",
+        status: res.status,
+      };
+    }
+    const text = await res.text();
+    return { data: text, source: "api", status: res.status };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : "Không thể tải phụ đề clip",
+      source: "fallback",
+    };
+  }
 }
 
 export function normalizeClipPath(filePath: string, lesson?: string): string {
@@ -271,7 +396,8 @@ export async function resolveProtectedDownloadClipUrl(
   const clean = normalizeClipPath(filePath, lesson);
   if (!clean) return "";
   const ticket = await requestAuthTicket("DOWNLOAD", clean);
-  return getDownloadClipUrl(filePath, lesson, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadClipUrl(filePath, lesson, ticket);
 }
 
 /**
@@ -309,7 +435,8 @@ export async function resolveProtectedPreviewClipUrl(
   const clean = normalizeClipPath(filePath, lesson);
   if (!clean) return "";
   const ticket = await requestAuthTicket("DOWNLOAD", clean);
-  return getPreviewClipUrl(filePath, lesson, ticket || undefined);
+  if (!ticket) return "";
+  return getPreviewClipUrl(filePath, lesson, ticket);
 }
 
 export async function resolveProtectedDownloadZipUrl(
@@ -318,7 +445,8 @@ export async function resolveProtectedDownloadZipUrl(
 ): Promise<string> {
   const cleanLesson = (lesson || "clips").trim();
   const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
-  return getDownloadZipUrl(cleanLesson, user, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadZipUrl(cleanLesson, user, ticket);
 }
 
 export function getDownloadSelectedZipUrl(
@@ -344,7 +472,8 @@ export async function resolveProtectedDownloadSelectedZipUrl(
 ): Promise<string> {
   const cleanLesson = (lesson || "clips").trim();
   const ticket = await requestAuthTicket("DOWNLOAD", cleanLesson);
-  return getDownloadSelectedZipUrl(cleanLesson, paths, user, ticket || undefined);
+  if (!ticket) return "";
+  return getDownloadSelectedZipUrl(cleanLesson, paths, user, ticket);
 }
 
 export async function resolveProtectedStreamUrl(
@@ -399,6 +528,10 @@ export type RenderSegmentsRequest = SegmentsData & {
   videoUrl?: string;
   user?: string;
   autoConcat?: boolean;
+  burnSubtitles?: boolean;
+  subtitleStyle?: SubtitleStyle;
+  exportSoftSubtitles?: boolean;
+  transcript?: TranscriptData;
   segments: Array<Segment & { videoName?: string; videoUrl?: string; videoHash?: string }>;
 };
 
@@ -482,6 +615,7 @@ export async function submitRenderSegments(
       outputDirectory?: string;
       lesson?: string;
       engine?: string;
+      warnings?: RenderWarningItem[];
     }>(rawJson);
 
     return {
@@ -494,6 +628,7 @@ export async function submitRenderSegments(
       outputDirectory: json.outputDirectory,
       lesson: json.lesson,
       engine: json.engine,
+      warnings: json.warnings,
     };
   } catch (err) {
     return {
@@ -614,6 +749,7 @@ export async function analyzeVideoBackend(payload: {
   duration: number;
   force?: boolean;
   url?: string;
+  progressId?: string;
 }): Promise<ApiResponse<AnalyzeResponse>> {
   try {
     const requestBody: {
@@ -623,6 +759,7 @@ export async function analyzeVideoBackend(payload: {
       force: boolean;
       hash?: string;
       url?: string;
+      progressId?: string;
     } = {
       videoName: payload.videoName,
       lesson: payload.lesson,
@@ -634,6 +771,9 @@ export async function analyzeVideoBackend(payload: {
     }
     if (payload.url) {
       requestBody.url = payload.url;
+    }
+    if (payload.progressId) {
+      requestBody.progressId = payload.progressId;
     }
 
     const res = await apiFetch(`${API_BASE}/analyze`, {
@@ -677,6 +817,9 @@ export interface AnalyzeWithAutoSyncOptions {
   hash?: string;
   force?: boolean;
   url?: string;
+  progressId?: string;
+  createProgressId?: () => string;
+  onProgressSession?: (progressId: string) => void;
   getLocalBlob?: () => Promise<Blob | null>;
   analyzeFn?: typeof analyzeVideoBackend;
   uploadFn?: typeof uploadVideoFile;
@@ -700,7 +843,8 @@ function isMissingBackendMediaError(res: ApiResponse<AnalyzeResponse>): boolean 
 
 /**
  * Gọi /api/video/analyze; nếu Backend thiếu tệp vật lý trong uploads/ nhưng trình duyệt
- * còn giữ video trong IndexedDB, tự động đồng bộ qua /api/video/upload-sample rồi thử lại 1 lần.
+ * còn giữ video trong IndexedDB, tự động đồng bộ qua /api/video/upload-sample rồi thử lại 1 lần
+ * (kèm xoay sang `progressId` mới và kích hoạt lại kênh SSE cho lượt thử lại).
  */
 export async function analyzeVideoWithAutoSync(
   options: AnalyzeWithAutoSyncOptions
@@ -710,14 +854,20 @@ export async function analyzeVideoWithAutoSync(
   const serverUrl =
     options.url && !options.url.startsWith("blob:") ? options.url : undefined;
 
-  const firstRes = await analyzeFn({
+  const firstProgressId = options.progressId ?? options.createProgressId?.();
+  const firstPromise = analyzeFn({
     videoName: options.videoName,
     lesson: options.lesson,
     duration: options.duration,
     hash: options.hash,
     force: options.force,
     url: serverUrl,
+    progressId: firstProgressId,
   });
+  if (firstProgressId) {
+    options.onProgressSession?.(firstProgressId);
+  }
+  const firstRes = await firstPromise;
 
   if (
     firstRes.source === "api" &&
@@ -744,14 +894,22 @@ export async function analyzeVideoWithAutoSync(
       if (uploadRes.source === "api" && uploadRes.data?.sha256) {
         const syncedHash = uploadRes.data.sha256;
         const syncedUrl = uploadRes.data.cloud_url || serverUrl;
-        const retryRes = await analyzeFn({
+        const retryProgressId = options.createProgressId
+          ? options.createProgressId()
+          : options.progressId;
+        const retryPromise = analyzeFn({
           videoName: options.videoName,
           lesson: options.lesson,
           duration: options.duration,
           hash: syncedHash,
           force: options.force,
           url: syncedUrl,
+          progressId: retryProgressId,
         });
+        if (retryProgressId) {
+          options.onProgressSession?.(retryProgressId);
+        }
+        const retryRes = await retryPromise;
         return {
           response: retryRes,
           syncedHash,
@@ -768,19 +926,223 @@ export async function analyzeVideoWithAutoSync(
   };
 }
 
+export interface AnalyzeProgressStreamEvent {
+  status: string;
+  stage: string;
+  percent: number;
+  stageEnd?: number;
+  message?: string;
+  updatedAt?: number;
+}
+
+export interface AnalyzeProgressStreamHandlers {
+  onProgress: (event: AnalyzeProgressStreamEvent) => void;
+  onDone?: (event: AnalyzeProgressStreamEvent) => void;
+  onError?: (event: AnalyzeProgressStreamEvent) => void;
+}
+
+interface EventSourceLike {
+  addEventListener(type: string, listener: (ev: { data?: string }) => void): void;
+  close(): void;
+}
+
+export interface OpenAnalyzeProgressStreamOptions {
+  EventSourceCtor?: new (url: string) => EventSourceLike;
+  requestTicket?: (purpose: "SSE", resourceId: string) => Promise<string | null>;
+  hasAccessToken?: () => boolean;
+  initialDelayMs?: number;
+  reconnectDelaysMs?: number[];
+}
+
+const DEFAULT_SSE_RECONNECT_DELAYS_MS = [250, 750, 1500, 3000, 5000];
+
+/**
+ * Mở kênh SSE tới `GET /api/video/analyze-progress/{progressId}/stream` để nhận
+ * tiến độ thật mà Python ghi ra tệp mỗi 5 giây và đẩy vào bộ làm mượt 60fps.
+ *
+ * - Người dùng đã đăng nhập: xin vé ngắn hạn dùng 1 lần (`purpose="SSE"`, AD-4) trước mỗi lần mở.
+ * - Khi lỗi mạng/404 sớm/proxy ngắt: đóng ngay `EventSource` cũ (tránh lặp vô hạn vé đã dùng)
+ *   và thử nối lại có giới hạn kèm vé mới (F10 FR-7).
+ * - Trả về hàm `close()` idempotent dọn sạch cả `EventSource` lẫn timer chờ reconnect.
+ */
+export function openAnalyzeProgressStream(
+  progressId: string,
+  handlers: AnalyzeProgressStreamHandlers,
+  options?: OpenAnalyzeProgressStreamOptions
+): () => void {
+  const cleanId = (progressId || "").trim();
+  const Ctor =
+    options?.EventSourceCtor ??
+    (typeof EventSource !== "undefined" ? (EventSource as unknown as new (url: string) => EventSourceLike) : undefined);
+
+  if (!cleanId || !Ctor) {
+    return () => {};
+  }
+
+  const reconnectDelays = options?.reconnectDelaysMs ?? DEFAULT_SSE_RECONNECT_DELAYS_MS;
+  const ticketFn = options?.requestTicket ?? requestAuthTicket;
+  const hasAuthFn = options?.hasAccessToken ?? (() => Boolean(getAccessToken()));
+  const guestInitialDelayMs = options?.initialDelayMs ?? 80;
+
+  let closed = false;
+  let currentEs: EventSourceLike | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryIndex = 0;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const closeCurrentEs = () => {
+    const active = currentEs;
+    currentEs = null;
+    if (active) {
+      try {
+        active.close();
+      } catch (err) {
+        console.debug("Bỏ qua lỗi khi đóng EventSource tiến độ:", err);
+      }
+    }
+  };
+
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    clearRetryTimer();
+    closeCurrentEs();
+  };
+
+  const parsePayload = (raw?: string): AnalyzeProgressStreamEvent | null => {
+    if (!raw) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<AnalyzeProgressStreamEvent>;
+      if (!parsed || typeof parsed !== "object") return null;
+      return {
+        status: typeof parsed.status === "string" ? parsed.status : "running",
+        stage: typeof parsed.stage === "string" ? parsed.stage : "whisper",
+        percent: typeof parsed.percent === "number" && Number.isFinite(parsed.percent) ? parsed.percent : 0,
+        stageEnd:
+          typeof parsed.stageEnd === "number" && Number.isFinite(parsed.stageEnd)
+            ? parsed.stageEnd
+            : undefined,
+        message: typeof parsed.message === "string" ? parsed.message : undefined,
+        updatedAt: typeof parsed.updatedAt === "number" ? parsed.updatedAt : undefined,
+      };
+    } catch (err) {
+      console.debug("Bỏ qua payload SSE tiến độ không hợp lệ:", err);
+      return null;
+    }
+  };
+
+  const scheduleReconnect = () => {
+    if (closed || retryIndex >= reconnectDelays.length) {
+      return;
+    }
+    const delayMs = reconnectDelays[retryIndex++];
+    clearRetryTimer();
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      void connect(false);
+    }, delayMs);
+  };
+
+  const connect = async (isFirstAttempt: boolean) => {
+    if (closed) return;
+    closeCurrentEs();
+
+    const baseUrl = `${API_BASE}/analyze-progress/${encodeURIComponent(cleanId)}/stream`;
+    let streamUrl = baseUrl;
+
+    if (hasAuthFn()) {
+      let ticket: string | null = null;
+      try {
+        ticket = await ticketFn("SSE", cleanId);
+      } catch (err) {
+        console.debug("Không thể xin vé SSE tiến độ:", err);
+      }
+      if (closed) return;
+      if (!ticket) {
+        scheduleReconnect();
+        return;
+      }
+      streamUrl = `${baseUrl}?ticket=${encodeURIComponent(ticket)}`;
+    } else if (isFirstAttempt && guestInitialDelayMs > 0) {
+      clearRetryTimer();
+      retryTimer = setTimeout(() => {
+        retryTimer = null;
+        void connect(false);
+      }, guestInitialDelayMs);
+      return;
+    }
+
+    let es: EventSourceLike;
+    try {
+      es = new Ctor(streamUrl);
+    } catch (err) {
+      console.debug("Không thể khởi tạo EventSource tiến độ:", err);
+      scheduleReconnect();
+      return;
+    }
+    currentEs = es;
+
+    es.addEventListener("progress", (ev) => {
+      if (closed || currentEs !== es) return;
+      retryIndex = 0;
+      const payload = parsePayload(ev?.data);
+      if (payload) {
+        handlers.onProgress(payload);
+      }
+    });
+
+    es.addEventListener("done", (ev) => {
+      if (closed || currentEs !== es) return;
+      const payload = parsePayload(ev?.data);
+      close();
+      if (payload) {
+        handlers.onDone?.(payload);
+      }
+    });
+
+    es.addEventListener("error", (ev) => {
+      if (closed || currentEs !== es) return;
+      const payload = parsePayload(ev?.data);
+      if (payload) {
+        close();
+        handlers.onError?.(payload);
+        return;
+      }
+      // Lỗi mạng / 404 sớm trước khi POST /analyze kịp đăng ký phiên / proxy ngắt:
+      // đóng ngay EventSource cũ để trình duyệt KHÔNG tự gọi lại URL chứa vé SSE đã tiêu thụ.
+      closeCurrentEs();
+      scheduleReconnect();
+    });
+  };
+
+  void connect(true);
+  return close;
+}
+
 export interface SaveProjectPayload {
+  videoId?: number;
+  version?: number;
   user?: string;
   lesson: string;
   video: string;
   videoUrl?: string;
   duration?: number;
   segments: unknown[];
+  transcript?: TranscriptData;
   [key: string]: unknown;
 }
 
 export interface SaveProjectResponse {
   status: string;
   message: string;
+  videoId?: number;
+  version?: number;
   user?: string;
   lesson?: string;
   localDirectory?: string;
@@ -788,6 +1150,10 @@ export interface SaveProjectResponse {
   r2Url?: string;
   files?: string[];
   savedAt?: number;
+  error?: string;
+  latestVersion?: number;
+  latestSegments?: unknown[];
+  latestProject?: Record<string, unknown>;
 }
 
 export async function saveProjectToBackend(
@@ -800,12 +1166,39 @@ export async function saveProjectToBackend(
       body: JSON.stringify(payload),
     });
 
+    if (res.status === 409) {
+      const conflictData = (await res.json().catch(() => ({}))) as SaveProjectResponse;
+      return {
+        data: conflictData,
+        error: conflictData.message || "Phiên bản dự án đã cũ, có bản mới hơn trên máy chủ.",
+        source: "api",
+        status: 409,
+      };
+    }
+
+    // F02: /save đã chuyển sang bắt buộc đăng nhập. Trả lỗi rõ ràng thay vì
+    // để rơi xuống nhánh fallback khiến UI báo "đã lưu cục bộ" (thành công giả).
+    if (res.status === 401 || res.status === 403) {
+      const body = (await res.json().catch(() => ({}))) as {
+        error?: { code?: string; message?: string };
+      };
+      return {
+        error:
+          body.error?.message ||
+          (res.status === 401
+            ? "Cần đăng nhập để lưu dự án."
+            : "Bạn không có quyền lưu dự án này."),
+        source: "api",
+        status: res.status,
+      };
+    }
+
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}: ${res.statusText}`);
     }
 
     const data: SaveProjectResponse = await res.json();
-    return { data, source: "api" };
+    return { data, source: "api", status: res.status };
   } catch (err) {
     return {
       error: err instanceof Error ? err.message : "Không thể kết nối API lưu dự án",

@@ -22,11 +22,19 @@ import java.util.List;
 public class TicketAuthFilter extends OncePerRequestFilter {
 
     private static final String STREAM_PREFIX = "/api/video/stream/";
+    private static final String ANALYZE_PROGRESS_PREFIX = "/api/video/analyze-progress/";
+    private static final String ANALYZE_PROGRESS_SUFFIX = "/stream";
 
     private final TicketService ticketService;
+    private RolePermissionService rolePermissionService;
 
     public TicketAuthFilter(TicketService ticketService) {
         this.ticketService = ticketService;
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setRolePermissionService(RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
     @Override
@@ -70,7 +78,7 @@ public class TicketAuthFilter extends OncePerRequestFilter {
             UsernamePasswordAuthenticationToken auth = new UsernamePasswordAuthenticationToken(
                     principal,
                     null,
-                    List.of(new SimpleGrantedAuthority("ROLE_" + role))
+                    JwtAuthFilter.buildAuthorities(role, rolePermissionService, principal)
             );
             SecurityContextHolder.getContext().setAuthentication(auth);
             filterChain.doFilter(request, response);
@@ -86,6 +94,17 @@ public class TicketAuthFilter extends OncePerRequestFilter {
             String hash = uri.substring(STREAM_PREFIX.length());
             if (!hash.isBlank() && !hash.contains("/")) {
                 return new TicketTarget("STREAM", hash);
+            }
+            return null;
+        }
+        if (uri.startsWith(ANALYZE_PROGRESS_PREFIX)
+                && uri.endsWith(ANALYZE_PROGRESS_SUFFIX)
+                && uri.length() > ANALYZE_PROGRESS_PREFIX.length() + ANALYZE_PROGRESS_SUFFIX.length()) {
+            String progressId = uri.substring(
+                    ANALYZE_PROGRESS_PREFIX.length(),
+                    uri.length() - ANALYZE_PROGRESS_SUFFIX.length());
+            if (!progressId.isBlank() && !progressId.contains("/")) {
+                return new TicketTarget("SSE", progressId);
             }
             return null;
         }

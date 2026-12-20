@@ -1,11 +1,13 @@
 "use client";
 
-import React, { useState, useRef, useEffect, useMemo } from "react";
-import { Segment, JoinedVideoClip } from "@/types";
+import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
+import { Segment, JoinedVideoClip, TranscriptData } from "@/types";
 import { formatTime } from "@/lib/utils";
+import { formatDisplayPercent } from "@/lib/analysisProgress";
 import { resolvePlayableVideoUrl } from "@/lib/videoLibrary";
 import { getVideoBlob } from "@/lib/videoStorage";
-import { resolveProtectedStreamUrl } from "@/lib/api";
+import { fetchVideoSubtitles, resolveProtectedStreamUrl } from "@/lib/api";
+import { buildCuesFromSentences, formatCuesToVtt } from "@/lib/subtitles";
 import { extractSha256FromStreamUrl } from "@/lib/mergeSelection";
 import {
   clampSeekTarget,
@@ -22,6 +24,7 @@ import {
   Film,
   Link2,
   UploadCloud,
+  Subtitles,
 } from "lucide-react";
 
 interface VideoCanvasViewportProps {
@@ -30,6 +33,8 @@ interface VideoCanvasViewportProps {
   currentTime: number;
   totalDuration: number;
   videoTitle: string;
+  videoId?: number;
+  transcript?: TranscriptData | null;
   externalVideoUrl?: string | null;
   joinedVideos?: JoinedVideoClip[];
   isPlaying?: boolean;
@@ -55,6 +60,8 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
   currentTime,
   totalDuration,
   videoTitle,
+  videoId,
+  transcript,
   externalVideoUrl,
   joinedVideos = [],
   segments = [],
@@ -64,6 +71,7 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
   isAnalyzing = false,
   analysisProgress = 0,
   analysisStep = "",
+  mode,
   onSeek,
   onTogglePlay,
   onDurationChange,
@@ -73,6 +81,8 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
   onToggleMute,
 }) => {
   const [aspect, setAspect] = useState<"landscape" | "portrait">("landscape");
+  const [showSubtitles, setShowSubtitles] = useState<boolean>(false);
+  const [subtitleBlobUrl, setSubtitleBlobUrl] = useState<string | null>(null);
 
   // Xác định clip đang hoạt động dựa trên currentTime và danh sách joinedVideos
   const { activeClip, activeClipIndex } = useMemo(() => {
@@ -90,6 +100,15 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
       activeClipIndex: joinedVideos.length - 1,
     };
   }, [joinedVideos, currentTime]);
+
+  const isPrimaryClip = !activeClip || activeClipIndex === 0;
+  const activeSubtitleVideoId = isPrimaryClip
+    ? (activeClip?.videoId ?? (mode !== "raw" ? videoId : undefined))
+    : activeClip?.videoId;
+  const hasPrimaryLocalTranscript = Boolean(
+    isPrimaryClip && transcript?.sentences && transcript.sentences.length > 0
+  );
+  const hasSubtitleSource = Boolean(activeSubtitleVideoId || hasPrimaryLocalTranscript);
 
   const rawUrl = activeClip?.url || externalVideoUrl || null;
   const activeVideoUrl = useMemo(() => {
@@ -286,6 +305,7 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
       videoRef.current.currentTime = initialSeek;
       videoRef.current.volume = isMuted ? 0 : volume / 100;
       videoRef.current.muted = isMuted;
+      syncSubtitleTrackMode(videoRef.current);
 
       if (isPlaying) {
         videoRef.current
@@ -300,6 +320,77 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
       }
     }
   };
+
+  // F23 §6.5: Nạp phụ đề WebVTT qua fetch (kèm JWT) -> Blob URL cho thẻ <track>, thu hồi URL khi đổi/đóng
+  useEffect(() => {
+    if (!showSubtitles) {
+      setSubtitleBlobUrl(null);
+      return;
+    }
+
+    let cancelled = false;
+    let createdUrl: string | null = null;
+
+    const loadVtt = async () => {
+      let vttText = "";
+      if (activeSubtitleVideoId) {
+        const res = await fetchVideoSubtitles(activeSubtitleVideoId, "vtt");
+        if (res.source === "api" && res.data && res.data.trim().startsWith("WEBVTT")) {
+          vttText = res.data;
+        }
+      }
+      if (!vttText && hasPrimaryLocalTranscript && transcript) {
+        const built = buildCuesFromSentences(transcript.sentences);
+        vttText = formatCuesToVtt(built.cues);
+      }
+
+      if (cancelled || !vttText) {
+        if (!cancelled) {
+          setSubtitleBlobUrl(null);
+          if (!vttText) {
+            setShowSubtitles(false);
+          }
+        }
+        return;
+      }
+
+      const blob = new Blob([vttText], { type: "text/vtt;charset=utf-8" });
+      createdUrl = URL.createObjectURL(blob);
+      setSubtitleBlobUrl(createdUrl);
+    };
+
+    void loadVtt();
+
+    return () => {
+      cancelled = true;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [showSubtitles, activeSubtitleVideoId, hasPrimaryLocalTranscript, transcript]);
+
+  // Tự tắt trạng thái nút CC khi chuyển sang video chưa có transcript
+  useEffect(() => {
+    if (!hasSubtitleSource && showSubtitles) {
+      setShowSubtitles(false);
+    }
+  }, [hasSubtitleSource, showSubtitles]);
+
+  const syncSubtitleTrackMode = useCallback(
+    (video: HTMLVideoElement | null) => {
+      if (!video || !video.textTracks) return;
+      const mode = showSubtitles && subtitleBlobUrl ? "showing" : "hidden";
+      for (let i = 0; i < video.textTracks.length; i++) {
+        video.textTracks[i].mode = mode;
+      }
+    },
+    [showSubtitles, subtitleBlobUrl]
+  );
+
+  // Đồng bộ chế độ hiển thị của HTMLTextTrack khi bật/tắt nút CC
+  useEffect(() => {
+    syncSubtitleTrackMode(videoRef.current);
+  }, [syncSubtitleTrackMode, videoSrc]);
 
   useEffect(() => {
     if (videoRef.current) {
@@ -604,11 +695,36 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
         {/* Right: Tỉ lệ 16:9 Landscape & Nút thao tác */}
         <div className="flex items-center gap-2">
           {isAnalyzing && (
-            <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-700 font-bold animate-pulse flex items-center gap-1">
+            <span className="text-[10px] font-mono tabular-nums px-2 py-0.5 rounded bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-200 border border-indigo-300 dark:border-indigo-700 font-bold animate-pulse flex items-center gap-1">
               <Sparkles className="w-2.5 h-2.5 text-indigo-600 animate-spin" />
-              <span>⚡ Đang phân tích AI: {Math.round(analysisProgress)}%</span>
+              <span>
+                ⚡ Đang phân tích AI: {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%
+              </span>
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setShowSubtitles((prev) => !prev)}
+            disabled={!hasSubtitleSource}
+            aria-pressed={showSubtitles}
+            className={`flex items-center gap-1 text-xs font-bold px-2.5 py-1.5 rounded-xl border transition shadow-2xs ${
+              showSubtitles
+                ? "bg-indigo-600 text-white border-indigo-600 cursor-pointer"
+                : hasSubtitleSource
+                ? "bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border-slate-200/80 dark:border-white/10 cursor-pointer"
+                : "bg-slate-100/70 dark:bg-white/5 text-slate-400 border-slate-200/60 dark:border-white/10 cursor-not-allowed opacity-60"
+            }`}
+            title={
+              hasSubtitleSource
+                ? showSubtitles
+                  ? "Tắt phụ đề xem trước (CC)"
+                  : "Bật phụ đề xem trước từ transcript (CC)"
+                : "Chưa có transcript để hiển thị phụ đề"
+            }
+          >
+            <Subtitles className="w-3.5 h-3.5" />
+            <span>CC</span>
+          </button>
           <button
             onClick={() => setAspect(aspect === "landscape" ? "portrait" : "landscape")}
             className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-white/80 dark:bg-white/10 hover:bg-white dark:hover:bg-white/20 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 transition cursor-pointer shadow-2xs"
@@ -664,17 +780,21 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
                     <Sparkles className="w-6 h-6 text-amber-300 animate-pulse" />
                   </div>
                 </div>
-                <div className="text-3xl font-black font-mono text-white tracking-tight mb-1">
-                  {Math.round(analysisProgress)}%
+                <div className="text-3xl font-black font-mono tabular-nums text-white tracking-tight mb-1">
+                  {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%
                 </div>
                 <p className="text-xs font-bold text-indigo-200 mb-3 max-w-xs truncate">
                   {analysisStep || "Đang phân tích video bằng AI..."}
                 </p>
                 <div className="w-64 bg-slate-800 rounded-full h-2.5 overflow-hidden border border-slate-700 shadow-inner">
                   <div
-                    className="bg-gradient-to-r from-indigo-500 via-indigo-600 to-violet-500 h-full rounded-full transition-all duration-300 ease-out"
-                    style={{ width: `${Math.min(100, Math.max(5, analysisProgress))}%` }}
-                  />
+                    className="bg-gradient-to-r from-indigo-500 via-indigo-600 to-violet-500 w-full h-full rounded-full transition-transform duration-150 ease-linear will-change-transform relative overflow-hidden"
+                    style={{
+                      transform: `translateX(${Math.min(100, Math.max(3, analysisProgress)) - 100}%)`,
+                    }}
+                  >
+                    <div className="absolute inset-0 w-1/2 autocut-progress-shimmer pointer-events-none" />
+                  </div>
                 </div>
               </div>
             )}
@@ -694,7 +814,18 @@ export const VideoCanvasViewport: React.FC<VideoCanvasViewportProps> = ({
                   onError={handleVideoError}
                   className="w-full h-full object-contain cursor-pointer"
                   playsInline
-                />
+                >
+                  {showSubtitles && subtitleBlobUrl && (
+                    <track
+                      kind="subtitles"
+                      label="Tiếng Việt"
+                      srcLang="vi"
+                      src={subtitleBlobUrl}
+                      onLoad={() => syncSubtitleTrackMode(videoRef.current)}
+                      default
+                    />
+                  )}
+                </video>
 
                 {/* Play overlay when paused */}
                 {!isPlaying && !videoLoadError && (

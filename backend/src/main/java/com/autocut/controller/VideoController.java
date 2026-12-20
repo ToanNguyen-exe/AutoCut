@@ -2,6 +2,7 @@ package com.autocut.controller;
 
 
 
+import com.autocut.ai.AiKeyService;
 import com.autocut.dto.Models.Segment;
 
 import com.autocut.dto.Models.SegmentsDTO;
@@ -25,6 +26,7 @@ import com.autocut.service.CutPointService;
 import com.autocut.service.PythonRuntime;
 import com.autocut.service.BatchVideoCutService;
 import com.autocut.service.SegmentPersistenceService;
+import com.autocut.service.SubtitleService;
 import com.autocut.dto.Models.CutPointsDTO;
 import com.autocut.dto.Models.CutPoint;
 import com.autocut.dto.Models.CutRequestDTO;
@@ -67,6 +69,7 @@ import org.springframework.http.HttpHeaders;
 
 import org.springframework.http.HttpStatus;
 
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 
 import org.springframework.web.bind.annotation.*;
@@ -116,36 +119,94 @@ public class VideoController {
     private final com.autocut.video.VideoConcat videoConcat;
     private final SegmentPersistenceService segmentPersistenceService;
     private final WaveformGenerator waveformGenerator;
+    private final AiKeyService aiKeyService;
 
     /** F02 — null trong test cũ, luôn có trong production. Xem {@link #setAccessService}. */
     private com.autocut.auth.AccessService accessService;
+
+    /** Kênh quản lý phiên tiến độ AI (AD-10: dùng bean @Scheduled của Spring, fail-fast như accessService). */
+    private com.autocut.service.AnalyzeProgressService analyzeProgressService;
+
+    /** F08 — null trong test dựng tay; production luôn có qua {@link #setAuditService}. */
+    private com.autocut.audit.AuditService auditService;
+
+    /**
+     * Pool cắt clip song song cho {@code /render} (bean {@code cutClipPool}).
+     * Null trong test dựng tay → render chạy tuần tự như trước.
+     */
+    private java.util.concurrent.ExecutorService renderCutPool;
+
+    /** F44 — kiểm tra gói cước (GUEST/FREE) có phải chèn logo watermark khi export MP4 không. */
+    private com.autocut.plan.PlanService planService;
+
+    /** F23 — dịch vụ sinh phụ đề SRT/VTT (null trong test cũ, có sẵn trong production). */
+    private com.autocut.service.SubtitleService subtitleService;
+
+    private boolean requiresWatermark(com.autocut.auth.AuthPrincipal principal) {
+        return planService != null && planService.requiresWatermark(principal);
+    }
+
+    /** Phân quyền tính năng theo role (null trong test dựng tay; production luôn có). */
+    private com.autocut.auth.RolePermissionService rolePermissionService;
+
+    private void requireRoleFeature(com.autocut.auth.AuthPrincipal principal, String featureKey) {
+        if (rolePermissionService != null) {
+            rolePermissionService.requireFeature(principal, featureKey);
+        }
+    }
+
+    /** Ghi nhật ký an toàn: thiếu bean (test dựng tay) thì bỏ qua, không NPE. */
+    private void audit(com.autocut.auth.AuthPrincipal principal,
+                       com.autocut.audit.AuditAction action,
+                       String targetType, Object targetId,
+                       java.util.Map<String, Object> metadata) {
+        if (auditService == null) {
+            return;
+        }
+        auditService.record(principal, action, targetType, targetId, metadata);
+    }
 
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ExecutorService exportExecutor = Executors.newFixedThreadPool(4);
     private final Map<String, Map<String, Object>> exportJobs = new ConcurrentHashMap<>();
 
+    /**
+     * Chuyển {@link JsonNode} của Jackson 2 sang object Java thuần (Map/List/chuỗi/số).
+     *
+     * <p>Spring Boot 4 serialize HTTP response bằng Jackson 3 ({@code tools.jackson}), nó không
+     * biết kiểu {@code com.fasterxml.jackson.databind.JsonNode}. Trả thẳng JsonNode ra
+     * {@code ResponseEntity} khiến Jackson 3 coi nó như POJO thường và ghi ra 22 getter nội bộ
+     * ({@code array}, {@code bigDecimal}, {@code nodeType}…) thay vì dữ liệu thật.
+     */
+    private static Object toPlainJson(JsonNode node) {
+        if (node == null || node.isNull()) {
+            return null;
+        }
+        return new ObjectMapper().convertValue(node, Object.class);
+    }
+
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository) {
-        this(cacheService, configService, r2Service, videoRepository, new VideoCutter(new VideoProps(), configService), new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(new VideoCutter(new VideoProps(), configService), r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, new VideoCutter(new VideoProps(), configService), new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(new VideoCutter(new VideoProps(), configService), r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, CutPointService cutPointService) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, CutPointService cutPointService, BatchVideoCutService batchVideoCutService) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, new com.autocut.video.VideoConcat(new VideoProps()), null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, com.autocut.video.VideoConcat videoConcat) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), videoConcat, null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, new CutPointService(configService, new ObjectMapper()), new BatchVideoCutService(videoCutter, r2Service, configService, new ObjectMapper()), videoConcat, null, new WaveformGenerator(), null);
     }
 
     public VideoController(CacheService cacheService, ConfigService configService, CloudflareR2Service r2Service, VideoRepository videoRepository, VideoCutter videoCutter, CutPointService cutPointService, BatchVideoCutService batchVideoCutService, com.autocut.video.VideoConcat videoConcat) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, null, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, null, new WaveformGenerator(), null);
     }
 
     public VideoController(
@@ -158,7 +219,21 @@ public class VideoController {
             BatchVideoCutService batchVideoCutService,
             com.autocut.video.VideoConcat videoConcat,
             SegmentPersistenceService segmentPersistenceService) {
-        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, segmentPersistenceService, new WaveformGenerator());
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, segmentPersistenceService, new WaveformGenerator(), null);
+    }
+
+    public VideoController(
+            CacheService cacheService,
+            ConfigService configService,
+            CloudflareR2Service r2Service,
+            VideoRepository videoRepository,
+            VideoCutter videoCutter,
+            CutPointService cutPointService,
+            BatchVideoCutService batchVideoCutService,
+            com.autocut.video.VideoConcat videoConcat,
+            SegmentPersistenceService segmentPersistenceService,
+            WaveformGenerator waveformGenerator) {
+        this(cacheService, configService, r2Service, videoRepository, videoCutter, cutPointService, batchVideoCutService, videoConcat, segmentPersistenceService, waveformGenerator, null);
     }
 
     @Autowired
@@ -172,7 +247,8 @@ public class VideoController {
             BatchVideoCutService batchVideoCutService,
             com.autocut.video.VideoConcat videoConcat,
             @Autowired(required = false) SegmentPersistenceService segmentPersistenceService,
-            @Autowired(required = false) WaveformGenerator waveformGenerator) {
+            @Autowired(required = false) WaveformGenerator waveformGenerator,
+            @Autowired(required = false) AiKeyService aiKeyService) {
         this.cacheService = cacheService;
         this.configService = configService;
         this.r2Service = r2Service;
@@ -183,6 +259,7 @@ public class VideoController {
         this.videoConcat = videoConcat != null ? videoConcat : new com.autocut.video.VideoConcat(new VideoProps());
         this.segmentPersistenceService = segmentPersistenceService;
         this.waveformGenerator = waveformGenerator != null ? waveformGenerator : new WaveformGenerator();
+        this.aiKeyService = aiKeyService;
     }
 
     /**
@@ -200,6 +277,59 @@ public class VideoController {
     @Autowired
     public void setAccessService(com.autocut.auth.AccessService accessService) {
         this.accessService = accessService;
+    }
+
+    /**
+     * Inject bean {@link com.autocut.service.AnalyzeProgressService} do Spring quản lý (fail-fast,
+     * không để {@code required = false} để bảo đảm {@code @Scheduled} luôn hoạt động trong production).
+     */
+    @Autowired
+    public void setAnalyzeProgressService(com.autocut.service.AnalyzeProgressService analyzeProgressService) {
+        this.analyzeProgressService = analyzeProgressService;
+    }
+
+    /**
+     * F08: ghi nhật ký cho các thao tác thay đổi dữ liệu.
+     *
+     * <p>Dùng setter chứ không thêm tham số constructor vì lớp này đã có 6
+     * constructor tiện cho test; thêm tham số sẽ phải sửa toàn bộ.
+     */
+    @Autowired
+    public void setAuditService(com.autocut.audit.AuditService auditService) {
+        this.auditService = auditService;
+    }
+
+    /**
+     * Pool cắt nhiều clip của MỘT lần render (bean {@code cutClipPool}).
+     *
+     * <p>Trước đây {@code executeRenderSegments} duyệt {@code for} tuần tự nên giao diện
+     * ghi "đang cắt song song" mà thực tế cắt lần lượt: 2 clip phải chờ nhau, và mỗi
+     * clip lại tải lại toàn bộ video nguồn từ R2.
+     *
+     * <p>Dùng setter vì lớp này đã có 6 constructor tiện cho test. {@code required = false}
+     * để test dựng controller bằng tay vẫn chạy tuần tự như cũ.
+     */
+    @Autowired(required = false)
+    public void setRenderCutPool(@org.springframework.beans.factory.annotation.Qualifier("cutClipPool")
+                                 java.util.concurrent.ExecutorService renderCutPool) {
+        this.renderCutPool = renderCutPool;
+    }
+
+    /** F44: ép Fail-Fast khi chạy Spring Boot để không lọt clip không watermark cho GUEST/FREE. */
+    @Autowired
+    public void setPlanService(com.autocut.plan.PlanService planService) {
+        this.planService = planService;
+    }
+
+    /** F23: dịch vụ sinh phụ đề cho tính năng ghi cứng & xuất kèm .srt khi render/cắt clip. */
+    @Autowired(required = false)
+    public void setSubtitleService(com.autocut.service.SubtitleService subtitleService) {
+        this.subtitleService = subtitleService;
+    }
+
+    @Autowired
+    public void setRolePermissionService(com.autocut.auth.RolePermissionService rolePermissionService) {
+        this.rolePermissionService = rolePermissionService;
     }
 
 
@@ -228,7 +358,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestParam("file") MultipartFile file) {
-
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_UPLOAD_VIDEO);
         if (file.isEmpty()) {
 
             return ResponseEntity.badRequest().body(Map.of("error", "File video rỗng!"));
@@ -267,6 +397,22 @@ public class VideoController {
 
             String hash = cacheService.computeSha256(tempFile);
 
+            // F00: hash trùng của cùng user -> upsert; của user khác -> 409 Conflict (không ghi đè)
+            Optional<VideoEntity> existingByHash = videoRepository.findBySha256Hash(hash);
+            if (existingByHash.isPresent()) {
+                Long existingOwner = existingByHash.get().getOwnerId();
+                Long requesterId = principal != null ? principal.userId() : null;
+                if (existingOwner != null && !existingOwner.equals(requesterId)) {
+                    log.warn("Từ chối upload trùng hash từ user khác: hash={}, owner={}, requester={}",
+                            hash, existingOwner, requesterId);
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(Map.of(
+                            "status", "ERROR",
+                            "errorCode", "VIDEO_HASH_CONFLICT",
+                            "error", "Video này đã tồn tại và thuộc quyền sở hữu của người dùng khác"
+                    ));
+                }
+            }
+
             String safeSlug = sanitizeStem(originalFilename);
             String ext = "";
             int dot = originalFilename.lastIndexOf('.');
@@ -299,8 +445,8 @@ public class VideoController {
                 publicUrl = "http://localhost:8080/api/video/stream/" + hash;
             }
 
-            // Lưu thông tin video vào Database
-            VideoEntity videoEntity = videoRepository.findBySha256Hash(hash).orElse(new VideoEntity());
+            // Lưu thông tin video vào Database (F00: upsert bản ghi hiện có nếu trùng hash cùng user)
+            VideoEntity videoEntity = existingByHash.orElseGet(VideoEntity::new);
             videoEntity.setFileName(originalFilename);
             videoEntity.setSha256Hash(hash);
             videoEntity.setFileSize(file.getSize());
@@ -342,6 +488,12 @@ public class VideoController {
 
             Map<String, Object> response = new HashMap<>();
             response.put("status", "SUCCESS");
+            if (videoEntity.getId() != null) {
+                response.put("videoId", videoEntity.getId());
+            }
+            if (videoEntity.getVersion() != null) {
+                response.put("version", videoEntity.getVersion());
+            }
             response.put("file_name", originalFilename);
             response.put("file_size", file.getSize());
             response.put("sha256", hash);
@@ -566,6 +718,21 @@ public class VideoController {
         }
     }
 
+    /**
+     * Tạo bản gọn của TranscriptDTO (lược bỏ `words`) để ghi vào thư mục `transcripts/` theo F23 §6.4;
+     * bản đầy đủ kèm `words` được lưu trong `cache/` và bảng `transcripts.words_json` của DB.
+     */
+    public static TranscriptDTO stripWordsForCompactTranscript(TranscriptDTO transcriptDTO) {
+        if (transcriptDTO == null || transcriptDTO.sentences() == null) {
+            return transcriptDTO;
+        }
+        List<Sentence> compactSentences = transcriptDTO.sentences().stream()
+                .map(s -> s == null ? null : new Sentence(s.id(), s.start(), s.end(), s.text(), null))
+                .filter(Objects::nonNull)
+                .toList();
+        return new TranscriptDTO(transcriptDTO.video(), transcriptDTO.duration(), compactSentences);
+    }
+
     private void saveTranscriptToTranscripts(TranscriptDTO transcriptDTO, String videoName) {
         if (transcriptDTO == null) return;
         try {
@@ -575,10 +742,58 @@ public class VideoController {
             }
             String cleanStem = sanitizeStem(videoName);
             Path transcriptFile = transcriptsDir.resolve(cleanStem + "_transcript.json");
-            objectMapper.writerWithDefaultPrettyPrinter().writeValue(transcriptFile.toFile(), transcriptDTO);
+            TranscriptDTO compact = stripWordsForCompactTranscript(transcriptDTO);
+            objectMapper.writerWithDefaultPrettyPrinter().writeValue(transcriptFile.toFile(), compact);
             log.info("Đã xuất duy nhất 1 file transcript vào transcripts: {}", transcriptFile.toAbsolutePath());
         } catch (Exception ex) {
             log.warn("Lỗi khi lưu file transcript vào transcripts: {}", ex.getMessage());
+        }
+    }
+
+    private boolean canEditVideo(com.autocut.auth.AuthPrincipal principal, VideoEntity video) {
+        if (video == null) {
+            return false;
+        }
+        if (accessService == null || principal == null) {
+            return true;
+        }
+        return accessService.effectivePermissions(principal, video).contains(com.autocut.auth.Permission.EDIT);
+    }
+
+    /**
+     * F23 FR-1: đồng bộ transcript kèm `words_json` vào bảng `transcripts` trong DB sau khi phân tích AI,
+     * chỉ ghi khi người gọi có quyền EDIT trên video khớp để giữ vững phân lập F02.
+     */
+    private void persistAnalyzedTranscriptToDb(
+            com.autocut.auth.AuthPrincipal principal,
+            Long requestedVideoId,
+            String hash,
+            String videoName,
+            TranscriptDTO transcriptDTO
+    ) {
+        if (segmentPersistenceService == null || transcriptDTO == null
+                || transcriptDTO.sentences() == null || transcriptDTO.sentences().isEmpty()) {
+            return;
+        }
+        try {
+            Optional<VideoEntity> matched = Optional.empty();
+            if (requestedVideoId != null && videoRepository != null) {
+                matched = videoRepository.findById(requestedVideoId);
+            } else if (principal != null && accessService != null) {
+                matched = findAccessibleVideoByMetadata(principal, hash, videoName);
+            } else {
+                if (hash != null && !hash.isBlank()) {
+                    matched = segmentPersistenceService.findVideo(hash);
+                }
+                if (matched.isEmpty() && videoName != null && !videoName.isBlank()) {
+                    matched = segmentPersistenceService.findVideo(videoName);
+                }
+            }
+            if (matched.isPresent() && canEditVideo(principal, matched.get())) {
+                segmentPersistenceService.saveTranscriptToDatabase(matched.get().getId(), transcriptDTO);
+            }
+        } catch (Exception dbEx) {
+            log.warn("Không thể đồng bộ transcript (words_json) vào Database: {}", dbEx.getMessage());
         }
     }
 
@@ -826,7 +1041,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> request) {
-
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_AI_ANALYZE);
         String videoName = (String) request.getOrDefault("videoName", "video.mp4");
 
         String lessonName = (String) request.getOrDefault("lesson", videoName);
@@ -851,6 +1066,8 @@ public class VideoController {
 
         boolean force = Boolean.TRUE.equals(request.get("force")) ||
                 "true".equalsIgnoreCase(String.valueOf(request.get("force")));
+
+        String progressId = request.get("progressId") instanceof String pid ? pid.trim() : "";
 
         // Nếu chưa truyền hash, thử tra cứu mã băm từ Database theo tên file video hoặc CloudUrl
         if (hash.isBlank() && videoRepository != null) {
@@ -885,6 +1102,80 @@ public class VideoController {
         Path projectRoot = resolveProjectRoot();
 
         Path tempOut = projectRoot.resolve("cache").resolve("ai_analyze_" + UUID.randomUUID() + ".json");
+        Path progressFile = null;
+        String activeProgressId = null;
+        if (analyzeProgressService != null && analyzeProgressService.isValidProgressId(progressId)) {
+            try {
+                progressFile = analyzeProgressService.registerSession(projectRoot, progressId, principal);
+                if (progressFile != null) {
+                    activeProgressId = progressId;
+                }
+            } catch (Exception ex) {
+                log.warn("Không thể khởi tạo file tiến độ cho progressId='{}': {}", progressId, ex.getMessage());
+            }
+        }
+
+        Long requestedVideoId = parseOptionalVideoId(request.get("videoId"));
+        java.util.concurrent.atomic.AtomicBoolean progressFinalized = new java.util.concurrent.atomic.AtomicBoolean(false);
+        try {
+            return executeAnalyzePipeline(
+                    principal,
+                    requestedVideoId,
+                    videoName,
+                    lessonName,
+                    hash,
+                    url,
+                    duration,
+                    force,
+                    projectRoot,
+                    tempOut,
+                    activeProgressId,
+                    progressFile,
+                    progressFinalized
+            );
+        } finally {
+            if (activeProgressId != null && !progressFinalized.get()) {
+                finalizeAnalyzeProgress(
+                        activeProgressId,
+                        progressFile,
+                        false,
+                        "Tiến trình phân tích AI gặp lỗi ngoài dự kiến.",
+                        progressFinalized
+                );
+            }
+        }
+    }
+
+    private void finalizeAnalyzeProgress(
+            String activeProgressId,
+            Path progressFile,
+            boolean success,
+            String message,
+            java.util.concurrent.atomic.AtomicBoolean progressFinalized) {
+        if (analyzeProgressService == null || activeProgressId == null) {
+            return;
+        }
+        if (!progressFinalized.compareAndSet(false, true)) {
+            return;
+        }
+        analyzeProgressService.markTerminal(activeProgressId, progressFile, success, message);
+        analyzeProgressService.scheduleCleanup(activeProgressId);
+    }
+
+    private ResponseEntity<?> executeAnalyzePipeline(
+            com.autocut.auth.AuthPrincipal principal,
+            Long requestedVideoId,
+            String videoName,
+            String lessonName,
+            String hash,
+            String url,
+            double duration,
+            boolean force,
+            Path projectRoot,
+            Path tempOut,
+            String activeProgressId,
+            Path progressFile,
+            java.util.concurrent.atomic.AtomicBoolean progressFinalized) {
 
         // Không được lặng lẽ trả SUCCESS khi AI chưa chạy: giao diện sẽ báo
         // "thành công" mà màn hình không đổi gì, người dùng tưởng ứng dụng treo.
@@ -921,6 +1212,10 @@ public class VideoController {
             if (force) {
                 command.add("--force");
             }
+            if (progressFile != null) {
+                command.add("--progress-file");
+                command.add(progressFile.toAbsolutePath().toString());
+            }
 
 
 
@@ -933,6 +1228,10 @@ public class VideoController {
             pb.environment().put("PYTHONPATH", ".");
 
             pb.environment().put("PYTHONIOENCODING", "utf-8");
+
+            if (aiKeyService != null) {
+                aiKeyService.applyToPythonEnvironment(pb.environment());
+            }
 
             pb.redirectErrorStream(true);
 
@@ -949,10 +1248,16 @@ public class VideoController {
                 }
             });
 
-            boolean finished = process.waitFor(10, TimeUnit.MINUTES);
+            // Trần thời gian chờ phải theo ĐỘ DÀI video, không phải hằng số.
+            // Đo thật: video 2 giờ (7191s) mất 486s khi mạng tốt, có lần tới 14,4 phút
+            // vì tải nguồn chậm — trần cứng 10 phút cũ giết tiến trình giữa chừng và
+            // người dùng thấy "phân tích tự dừng".
+            long timeoutMinutes = analyzeTimeoutMinutes(duration);
+            boolean finished = process.waitFor(timeoutMinutes, TimeUnit.MINUTES);
             if (!finished) {
                 process.destroyForcibly();
-                log.error("Tiến trình Python AI vượt quá thời gian chờ (10 phút) cho video '{}'", videoName);
+                log.error("Tiến trình Python AI vượt quá thời gian chờ ({} phút) cho video '{}' ({}s)",
+                        timeoutMinutes, videoName, duration);
             }
 
             String processLog = "";
@@ -979,7 +1284,7 @@ public class VideoController {
                 if (!hash.isBlank() && transcriptDTO != null) {
                     cacheService.saveTranscriptCache(hash, transcriptDTO);
                 }
-                saveTranscriptToTranscripts(transcriptDTO, videoName);
+                persistAnalyzedTranscriptToDb(principal, requestedVideoId, hash, videoName, transcriptDTO);
                 saveSegmentsToSegmentsFolder(segmentsDTO, lessonName, videoName);
 
                 // B3 & B6 (Thẻ 3.2): Tính điểm cắt âm học cut_points.json và căn chỉnh ranh giới Boundary Snapping
@@ -1023,6 +1328,13 @@ public class VideoController {
                 respMap.put("message", "Đã phân tích AI và xuất duy nhất 1 file json segment vào folder segments!");
 
                 saveSegmentsToSegmentsFolder(segmentsDTO, lessonName, videoName);
+                finalizeAnalyzeProgress(
+                        activeProgressId,
+                        progressFile,
+                        true,
+                        "Đã hoàn tất phân tích AI!",
+                        progressFinalized
+                );
                 return ResponseEntity.ok(respMap);
 
             } else {
@@ -1199,7 +1511,15 @@ public class VideoController {
 
                         saveSegmentsToSegmentsFolder(segsDto, lessonName, videoName);
                         saveTranscriptToTranscripts(normalizedDto, videoName);
+                        persistAnalyzedTranscriptToDb(principal, requestedVideoId, hash, videoName, normalizedDto);
 
+                        finalizeAnalyzeProgress(
+                                activeProgressId,
+                                progressFile,
+                                true,
+                                "Đã hoàn tất phân tích từ bản ghi có sẵn!",
+                                progressFinalized
+                        );
                         return ResponseEntity.ok(Map.of(
                                 "status", "SUCCESS",
                                 "mode", "analyzed",
@@ -1222,6 +1542,13 @@ public class VideoController {
         // SUCCESS — giao diện sẽ hiện "thành công" mà màn hình không đổi gì.
         if (pythonFailure != null) {
             log.error("AI pipeline thất bại và không có transcript dự phòng: {}", pythonFailure);
+            finalizeAnalyzeProgress(
+                    activeProgressId,
+                    progressFile,
+                    false,
+                    "Module AI không chạy được cho video này.",
+                    progressFinalized
+            );
             return ResponseEntity.status(HttpStatus.BAD_GATEWAY).body(Map.of(
                     "status", "ERROR",
                     "mode", "analyzed",
@@ -1271,6 +1598,13 @@ public class VideoController {
         saveSegmentsToSegmentsFolder(segmentsDTO, lessonName, videoName);
         saveTranscriptToTranscripts(transcriptDTO, videoName);
 
+        finalizeAnalyzeProgress(
+                activeProgressId,
+                progressFile,
+                true,
+                "Hoàn tất tạo phân đoạn dự phòng!",
+                progressFinalized
+        );
         return ResponseEntity.ok(Map.of(
                 "status", "FALLBACK",
                 "mode", "fallback",
@@ -1294,6 +1628,7 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> payload) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_SAVE_PROJECT);
         // F02 FR-7: thư mục output phải theo user trong JWT. Trước đây lấy
         // payload["user"], nên gửi {"user":"A"} là ghi đè dự án của A — vừa rò
         // dữ liệu vừa phá dữ liệu người khác. Body giờ bị bỏ qua hoàn toàn.
@@ -1309,6 +1644,58 @@ public class VideoController {
             Path userDir = resolveProjectRoot().resolve("output").resolve("users").resolve(safeUser).resolve(safeLesson);
             if (!Files.exists(userDir)) {
                 Files.createDirectories(userDir);
+            }
+
+            // F00: Kiểm tra videoId + version lạc hậu (Optimistic Concurrency Control)
+            Long requestedVideoId = payload.get("videoId") instanceof Number n ? n.longValue() : null;
+            Object rawVer = payload.containsKey("baseVersion") ? payload.get("baseVersion") : payload.get("version");
+            Long clientVersion = rawVer instanceof Number n ? n.longValue() : null;
+            Long requesterId = principal != null ? principal.userId() : null;
+            VideoEntity targetVideo = null;
+            Long updatedVersion = null;
+
+            if (requestedVideoId != null && videoRepository != null) {
+                Optional<VideoEntity> optVideo = videoRepository.findById(requestedVideoId);
+                if (optVideo.isEmpty()) {
+                    return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                            "status", "ERROR",
+                            "errorCode", "VIDEO_NOT_FOUND",
+                            "error", "Không tìm thấy videoId=" + requestedVideoId
+                    ));
+                }
+                VideoEntity existingVideo = optVideo.get();
+                if (existingVideo.getOwnerId() != null && !existingVideo.getOwnerId().equals(requesterId)) {
+                    return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
+                            "status", "ERROR",
+                            "errorCode", "VIDEO_NOT_FOUND",
+                            "error", "Không tìm thấy videoId=" + requestedVideoId
+                    ));
+                }
+
+                long currentVersion = existingVideo.getVersion() != null ? existingVideo.getVersion() : 0L;
+                if (clientVersion != null && !clientVersion.equals(currentVersion)) {
+                    Map<String, Object> conflictBody = new LinkedHashMap<>();
+                    conflictBody.put("status", "CONFLICT");
+                    conflictBody.put("errorCode", "VERSION_CONFLICT");
+                    conflictBody.put("error", "Phiên bản dự án đã cũ (client=" + clientVersion + ", latest=" + currentVersion + "). Vui lòng đồng bộ bản mới nhất.");
+                    conflictBody.put("videoId", existingVideo.getId());
+                    conflictBody.put("latestVersion", currentVersion);
+
+                    Path latestSegFile = userDir.resolve("segments.json");
+                    if (Files.exists(latestSegFile)) {
+                        conflictBody.put("latestSegments", objectMapper.readTree(latestSegFile.toFile()));
+                    } else {
+                        conflictBody.put("latestSegments", Collections.emptyList());
+                    }
+                    Path latestProjFile = userDir.resolve("project.json");
+                    if (Files.exists(latestProjFile)) {
+                        conflictBody.put("latestProject", objectMapper.readTree(latestProjFile.toFile()));
+                    } else {
+                        conflictBody.put("latestProject", Map.of("videoId", existingVideo.getId(), "version", currentVersion));
+                    }
+                    return ResponseEntity.status(HttpStatus.CONFLICT).body(conflictBody);
+                }
+                targetVideo = existingVideo;
             }
 
             // 1. Ghi file segments.json
@@ -1355,29 +1742,56 @@ public class VideoController {
                 log.warn("Không thể đồng bộ dự án lên Cloudflare R2: {}", r2Ex.getMessage());
             }
 
-            // 4. Đồng bộ lưu vào Database Neon Postgres (Thẻ 3.4) nếu tìm thấy VideoEntity
+            // 4. Đồng bộ lưu segments và transcript (F23 FR-1 & FR-5) vào Database Neon Postgres nếu tìm thấy VideoEntity
             int dbTopicsCount = 0;
-            if (segmentPersistenceService != null && segmentsData != null) {
+            Object transcriptPayload = payload.get("transcript");
+            if (segmentPersistenceService != null && (segmentsData != null || transcriptPayload != null)) {
                 try {
-                    String videoTarget = String.valueOf(payload.getOrDefault("video", ""));
-                    Optional<VideoEntity> matchedVideo = segmentPersistenceService.findVideo(videoTarget);
+                    Optional<VideoEntity> matchedVideo = targetVideo != null ? Optional.of(targetVideo) : Optional.empty();
+                    if (matchedVideo.isEmpty()) {
+                        String videoTarget = String.valueOf(payload.getOrDefault("video", ""));
+                        matchedVideo = segmentPersistenceService.findVideo(videoTarget);
+                    }
                     if (matchedVideo.isEmpty()) {
                         matchedVideo = segmentPersistenceService.findVideo(safeLesson);
                     }
                     if (matchedVideo.isPresent()) {
-                        List<Segment> segs = objectMapper.convertValue(
-                            segmentsData,
-                            objectMapper.getTypeFactory().constructCollectionType(List.class, Segment.class)
-                        );
-                        dbTopicsCount = segmentPersistenceService.saveSegmentsToDatabase(matchedVideo.get().getId(), segs);
-                        log.info("Đã đồng bộ {} chủ đề vào Database Neon Postgres cho video id={}", dbTopicsCount, matchedVideo.get().getId());
+                        if (segmentsData != null) {
+                            List<Segment> segs = objectMapper.convertValue(
+                                segmentsData,
+                                objectMapper.getTypeFactory().constructCollectionType(List.class, Segment.class)
+                            );
+                            dbTopicsCount = segmentPersistenceService.saveSegmentsToDatabase(matchedVideo.get().getId(), segs);
+                            log.info("Đã đồng bộ {} chủ đề vào Database Neon Postgres cho video id={}", dbTopicsCount, matchedVideo.get().getId());
+                        }
+                        if (transcriptPayload != null && canEditVideo(principal, matchedVideo.get())) {
+                            TranscriptDTO savedTr = objectMapper.convertValue(transcriptPayload, TranscriptDTO.class);
+                            if (savedTr != null && savedTr.sentences() != null && !savedTr.sentences().isEmpty()) {
+                                int savedSents = segmentPersistenceService.saveTranscriptToDatabase(matchedVideo.get().getId(), savedTr);
+                                log.info("Đã đồng bộ {} câu transcript (kèm words_json) vào Database cho video id={}",
+                                        savedSents, matchedVideo.get().getId());
+                            }
+                        }
                     }
                 } catch (Exception dbEx) {
-                    log.warn("Không thể đồng bộ segments vào Database Neon: {}", dbEx.getMessage());
+                    log.warn("Không thể đồng bộ segments/transcript vào Database Neon: {}", dbEx.getMessage());
                 }
             }
 
+            if (targetVideo != null) {
+                long nextVer = (targetVideo.getVersion() != null ? targetVideo.getVersion() : 0L) + 1L;
+                targetVideo.setVersion(nextVer);
+                targetVideo.setUpdatedAt(java.time.Instant.now());
+                VideoEntity saved = videoRepository.save(targetVideo);
+                updatedVersion = saved != null && saved.getVersion() != null ? saved.getVersion() : nextVer;
+            }
+
             log.info("Đã lưu dự án của user '{}' tại: {}", safeUser, userDir.toAbsolutePath());
+
+            // F08: lưu dự án là thao tác biên tập — ghi ai đã lưu bài nào.
+            audit(principal, com.autocut.audit.AuditAction.PROJECT_SAVED, "LESSON", safeLesson,
+                    java.util.Map.of("video", String.valueOf(payload.getOrDefault("video", "")),
+                            "dbTopicsSaved", dbTopicsCount));
 
             Map<String, Object> respMap = new LinkedHashMap<>();
             respMap.put("status", "SAVED");
@@ -1388,6 +1802,12 @@ public class VideoController {
             respMap.put("r2Url", r2Url != null ? r2Url : "");
             respMap.put("cloudUrl", r2Url != null ? r2Url : "");
             respMap.put("dbTopicsSaved", dbTopicsCount);
+            if (targetVideo != null) {
+                respMap.put("videoId", targetVideo.getId());
+            }
+            if (updatedVersion != null) {
+                respMap.put("version", updatedVersion);
+            }
             respMap.put("files", List.of(
                 "output/users/" + safeUser + "/" + safeLesson + "/project.json",
                 "output/users/" + safeUser + "/" + safeLesson + "/segments.json"
@@ -1436,6 +1856,7 @@ public class VideoController {
         }
         // Sửa phân đoạn là EDIT: REVIEWER xem được nhưng không sửa (F02 FR-2).
         accessService.require(principal, id, com.autocut.auth.Permission.EDIT);
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EDIT_SEGMENTS);
         int count = segmentPersistenceService.saveSegmentsToDatabase(id, segments);
         return ResponseEntity.ok(Map.of(
             "status", "SUCCESS",
@@ -1458,7 +1879,13 @@ public class VideoController {
         }
         // Xoá là sửa nội dung — cần EDIT, không phải chỉ VIEW.
         accessService.require(principal, id, com.autocut.auth.Permission.EDIT);
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EDIT_SEGMENTS);
         boolean deleted = segmentPersistenceService.deleteSegment(id, segmentId);
+        // F08: xoá phân đoạn là thao tác phá huỷ — phải truy được ai làm.
+        if (deleted) {
+            audit(principal, com.autocut.audit.AuditAction.SEGMENTS_SAVED, "VIDEO", id,
+                    java.util.Map.of("operation", "delete-segment", "segmentId", segmentId));
+        }
         SegmentsDTO updated = segmentPersistenceService.getSegmentsFromDatabase(id);
         return ResponseEntity.ok(Map.of(
             "deleted", deleted,
@@ -1577,27 +2004,31 @@ public class VideoController {
             Path projectFile = foundDir.resolve("project.json");
             if (Files.exists(projectFile)) {
                 JsonNode projectNode = objectMapper.readTree(projectFile.toFile());
-                responseData.put("project", projectNode);
+                responseData.put("project", toPlainJson(projectNode));
             }
 
             Path segmentsFile = foundDir.resolve("segments.json");
             if (Files.exists(segmentsFile)) {
                 JsonNode segmentsNode = objectMapper.readTree(segmentsFile.toFile());
-                responseData.put("segments", segmentsNode);
+                responseData.put("segments", toPlainJson(segmentsNode));
             }
 
             Path peaksFile = foundDir.resolve("peaks.json");
             if (Files.exists(peaksFile)) {
                 JsonNode peaksNode = objectMapper.readTree(peaksFile.toFile());
-                responseData.put("peaks", peaksNode);
+                responseData.put("peaks", toPlainJson(peaksNode));
             }
 
             // Tìm transcript tương ứng nếu có
             String videoName = rawVideo;
             if ((videoName == null || videoName.isBlank()) && responseData.containsKey("project")) {
-                JsonNode proj = (JsonNode) responseData.get("project");
-                if (proj.has("video")) {
-                    videoName = proj.get("video").asText();
+                // responseData giờ chứa object Java thuần (xem toPlainJson), không phải JsonNode.
+                Object projRaw = responseData.get("project");
+                if (projRaw instanceof java.util.Map<?, ?> projMap) {
+                    Object v = projMap.get("video");
+                    if (v != null) {
+                        videoName = String.valueOf(v);
+                    }
                 }
             }
 
@@ -1609,7 +2040,7 @@ public class VideoController {
                 }
                 if (Files.exists(transP)) {
                     JsonNode transNode = objectMapper.readTree(transP.toFile());
-                    responseData.put("transcript", transNode);
+                    responseData.put("transcript", toPlainJson(transNode));
                 }
             }
 
@@ -1673,7 +2104,7 @@ public class VideoController {
         if (Files.exists(peaksFile)) {
             try {
                 JsonNode node = objectMapper.readTree(peaksFile.toFile());
-                return ResponseEntity.ok(node);
+                return ResponseEntity.ok(toPlainJson(node));
             } catch (Exception e) {
                 log.warn("Không thể đọc file peaks.json tại {}: {}", peaksFile, e.getMessage());
             }
@@ -1700,7 +2131,7 @@ public class VideoController {
             if (Files.exists(peaksFile)) {
                 try {
                     JsonNode node = objectMapper.readTree(peaksFile.toFile());
-                    return ResponseEntity.ok(node);
+                    return ResponseEntity.ok(toPlainJson(node));
                 } catch (Exception ignored) {}
             }
             return ResponseEntity.ok(result);
@@ -1755,24 +2186,155 @@ public class VideoController {
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> payload,
             @RequestParam(value = "async", defaultValue = "false") boolean async) {
-        // F02 FR-7: chốt khoá thư mục ngay tại request thread. Truyền chuỗi đã
-        // suy ra vào closure thay vì đọc lại SecurityContext trong luồng async —
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
+        // F02 FR-7: xác thực & chốt khoá thư mục trước mọi kiểm tra năng lực máy chủ (chống dò libass khi chưa đăng nhập).
+        // Truyền chuỗi đã suy ra vào closure thay vì đọc lại SecurityContext trong luồng async —
         // luồng nền không mang SecurityContext nên sẽ ném hoặc rơi về "admin".
         final String ownerKey = ownerFolderKey(principal);
-        if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeRenderSegments(payload, ownerKey));
+        final boolean watermark = requiresWatermark(principal);
+        // F02 & F23 §6.2: nếu payload chỉ định videoId (dạng số hoặc chuỗi số), kiểm quyền EDIT ngay trên request thread
+        Long verifiedVideoId = parseOptionalVideoId(payload.get("videoId"));
+        if (verifiedVideoId != null && accessService != null) {
+            accessService.require(principal, verifiedVideoId, com.autocut.auth.Permission.EDIT);
         }
-        return executeRenderSegments(payload, ownerKey);
+        // F23 AC-6: kiểm tra hỗ trợ libass ngay trên request thread để trả 422 FFMPEG_NO_LIBASS tức thì
+        if (isTruthyFlag(payload.get("burnSubtitles")) && !videoCutter.isSubtitlesFilterAvailable()) {
+            throw new com.autocut.subtitle.SubtitleException(
+                    HttpStatus.UNPROCESSABLE_ENTITY,
+                    "FFMPEG_NO_LIBASS",
+                    "FFmpeg trên máy chủ chưa hỗ trợ libass (bộ lọc subtitles) nên không thể ghi cứng phụ đề. Bạn vẫn có thể xuất phụ đề mềm (.srt).");
+        }
+        final Long allowedVideoId = verifiedVideoId;
+        final com.autocut.auth.AuthPrincipal caller = principal;
+        if (async || isAsyncPayload(payload)) {
+            return submitAsyncExport(ownerKey, () -> executeRenderSegments(payload, ownerKey, caller, allowedVideoId, watermark));
+        }
+        return executeRenderSegments(payload, ownerKey, caller, allowedVideoId, watermark);
     }
 
-    private ResponseEntity<?> executeRenderSegments(Map<String, Object> payload, String ownerKey) {
+    private static boolean isTruthyFlag(Object val) {
+        if (val instanceof Boolean b) return b;
+        return val != null && "true".equalsIgnoreCase(String.valueOf(val).trim());
+    }
+
+    private static Long parseOptionalVideoId(Object rawVidId) {
+        if (rawVidId == null) {
+            return null;
+        }
+        if (rawVidId instanceof Number n) {
+            return n.longValue();
+        }
+        if (rawVidId instanceof String s) {
+            String trimmed = s.trim();
+            if (trimmed.isEmpty()) {
+                return null;
+            }
+            try {
+                return Long.parseLong(trimmed);
+            } catch (NumberFormatException ex) {
+                throw new com.autocut.subtitle.SubtitleException(
+                        HttpStatus.BAD_REQUEST, "INVALID_VIDEO_ID", "Mã video không hợp lệ.");
+            }
+        }
+        throw new com.autocut.subtitle.SubtitleException(
+                HttpStatus.BAD_REQUEST, "INVALID_VIDEO_ID", "Mã video không hợp lệ.");
+    }
+
+    private Optional<VideoEntity> findAccessibleVideoByMetadata(
+            com.autocut.auth.AuthPrincipal principal,
+            String videoHash,
+            String videoName
+    ) {
+        if (videoRepository == null || accessService == null || principal == null) {
+            return Optional.empty();
+        }
+        if (videoHash != null && !videoHash.isBlank()) {
+            List<VideoEntity> byHash = videoRepository.findAllBySha256Hash(videoHash);
+            if (!byHash.isEmpty()) {
+                return byHash.stream()
+                        .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.EDIT))
+                        .findFirst();
+            }
+        }
+        if (videoName != null && !videoName.isBlank()) {
+            return videoRepository.findAllByFileName(videoName).stream()
+                    .filter(v -> accessService.effectivePermissions(principal, v).contains(com.autocut.auth.Permission.EDIT))
+                    .findFirst();
+        }
+        return Optional.empty();
+    }
+
+    private static boolean isAdminPrincipal(com.autocut.auth.AuthPrincipal principal) {
+        return principal != null && "ADMIN".equalsIgnoreCase(principal.role());
+    }
+
+    private List<Sentence> extractRenderSubtitleSentences(
+            Map<String, Object> payload,
+            String videoHash,
+            String videoName,
+            com.autocut.auth.AuthPrincipal principal,
+            Long verifiedVideoId,
+            boolean allowInlinePayloadTranscript
+    ) {
+        if (allowInlinePayloadTranscript && payload != null) {
+            Object rawTranscript = payload.get("transcript");
+            if (rawTranscript != null) {
+                try {
+                    TranscriptDTO parsed = objectMapper.convertValue(rawTranscript, TranscriptDTO.class);
+                    if (parsed != null && parsed.sentences() != null && !parsed.sentences().isEmpty()) {
+                        return parsed.sentences();
+                    }
+                } catch (Exception ex) {
+                    log.debug("Không parse được transcript trong payload render: {}", ex.getMessage());
+                }
+            }
+        }
+        if (subtitleService == null) {
+            return List.of();
+        }
+        Optional<VideoEntity> accessibleVideo = (verifiedVideoId == null)
+                ? findAccessibleVideoByMetadata(principal, videoHash, videoName)
+                : Optional.empty();
+        Long effectiveVideoId = verifiedVideoId != null
+                ? verifiedVideoId
+                : accessibleVideo.map(VideoEntity::getId).orElse(null);
+        if (effectiveVideoId != null) {
+            TranscriptDTO dbTr = subtitleService.loadTranscriptForVideoId(effectiveVideoId);
+            if (dbTr != null && dbTr.sentences() != null && !dbTr.sentences().isEmpty()) {
+                return dbTr.sentences();
+            }
+        }
+        boolean canReadDisk = accessService == null
+                || principal == null
+                || verifiedVideoId != null
+                || isAdminPrincipal(principal)
+                || accessibleVideo.isPresent();
+        if (!canReadDisk) {
+            return List.of();
+        }
+        TranscriptDTO diskTr = subtitleService.loadTranscriptFromDisk(videoHash, videoName);
+        return (diskTr != null && diskTr.sentences() != null) ? diskTr.sentences() : List.of();
+    }
+
+    private ResponseEntity<?> executeRenderSegments(
+            Map<String, Object> payload,
+            String ownerKey,
+            com.autocut.auth.AuthPrincipal principal,
+            Long verifiedVideoId,
+            boolean watermark
+    ) {
         String lesson = (String) payload.getOrDefault("lesson", "Bai05_VongLap");
         String videoName = (String) payload.getOrDefault("video", "vibe_short.mp4");
         String defaultVideoHash = payload.get("videoHash") != null ? String.valueOf(payload.get("videoHash")).trim() : "";
         String defaultVideoUrl = payload.get("videoUrl") != null ? String.valueOf(payload.get("videoUrl")).trim() : "";
+        boolean burnSubtitles = isTruthyFlag(payload.get("burnSubtitles"));
+        boolean exportSoftSubtitles = isTruthyFlag(payload.get("exportSoftSubtitles"));
+        com.autocut.subtitle.SubtitleStyle subtitleStyle = com.autocut.subtitle.SubtitleStyle.parse(
+                payload.get("subtitleStyle") != null ? String.valueOf(payload.get("subtitleStyle")) : "default");
         List<?> rawSegments = (List<?>) payload.getOrDefault("segments", List.of());
         String user = ownerKey;
-        log.info("Tiếp nhận yêu cầu cắt video: user={}, lesson={}, video={}, số phân đoạn={}", user, lesson, videoName, rawSegments.size());
+        log.info("Tiếp nhận yêu cầu cắt video: user={}, lesson={}, video={}, số phân đoạn={}, burnSubtitles={}, exportSoftSubtitles={}",
+                user, lesson, videoName, rawSegments.size(), burnSubtitles, exportSoftSubtitles);
 
         // F04: chặn path traversal (/, \, ..) trong lesson; đồng thời chuẩn hoá ký tự đặc biệt Windows (:, *, ?...)
         // để tiêu đề video thực tế không bị từ chối 400 oan.
@@ -1798,75 +2360,156 @@ public class VideoController {
                 Files.createDirectories(outputDir);
             }
 
+            List<Sentence> subtitleSentences = (burnSubtitles || exportSoftSubtitles)
+                    ? extractRenderSubtitleSentences(payload, defaultVideoHash, videoName, principal, verifiedVideoId, true)
+                    : List.of();
+            com.autocut.subtitle.CueBuildResult prebuiltCues = !subtitleSentences.isEmpty()
+                    ? com.autocut.subtitle.CueBuilder.build(subtitleSentences)
+                    : null;
+            String primarySourceKey = defaultVideoHash + "|" + videoName;
+            Map<String, com.autocut.subtitle.CueBuildResult> cuesBySource = new HashMap<>();
+            cuesBySource.put(primarySourceKey, prebuiltCues);
+            // Bộ đếm dùng chung giữa các luồng cắt song song nên phải nguyên tử.
+            java.util.concurrent.atomic.AtomicInteger totalFastCues =
+                    new java.util.concurrent.atomic.AtomicInteger();
+
             List<Map<String, Object>> renderedFiles = new ArrayList<>();
-            int successCount = 0;
-            String lastCutError = null;
 
-            for (Object segObj : rawSegments) {
-                if (!(segObj instanceof Map<?, ?> rawMap)) continue;
-                @SuppressWarnings("unchecked")
-                Map<String, Object> segMap = (Map<String, Object>) rawMap;
+            // Gom hết clip cần cắt TRƯỚC, rồi mới cắt — nhờ vậy cắt được song song và
+            // nguồn video chỉ phải tải về đĩa một lần cho cả lần render.
+            List<RenderClip> clips = new ArrayList<>();
+            Path workDir = Files.createTempDirectory("autocut_render_");
+            Map<String, String> materializedSources = new java.util.concurrent.ConcurrentHashMap<>();
+            Map<Integer, Map<String, Object>> done = new java.util.concurrent.ConcurrentHashMap<>();
+            java.util.concurrent.atomic.AtomicReference<String> cutError =
+                    new java.util.concurrent.atomic.AtomicReference<>();
+            int successCount;
+            String lastCutError;
 
-                String segVideoName = firstNonBlankString(segMap.get("videoName"), videoName);
-                String segVideoHash = firstNonBlankString(segMap.get("videoHash"), defaultVideoHash);
-                String segVideoUrl = firstNonBlankString(segMap.get("videoUrl"), defaultVideoUrl);
-                String segSourcePath = resolveMergeVideoSource(segVideoName, segVideoHash, segVideoUrl);
-                if (segSourcePath == null || segSourcePath.isBlank()) {
-                    return ResponseEntity.badRequest().body(Map.of(
-                            "status", "ERROR",
-                            "error", "Không tìm thấy video nguồn khớp với '" + abbreviate(segVideoName)
-                                    + "'. Vui lòng kiểm tra hoặc tải video lên trước."));
+            try {
+                // Chỉ tải nguồn về đĩa khi có NHIỀU clip: một clip thì ffmpeg đọc một
+                // lần là đủ, tải sẵn chỉ làm chậm và biến luồng đơn thành phụ thuộc mạng.
+                int totalClips = 0;
+                for (Object segObj : rawSegments) {
+                    if (!(segObj instanceof Map<?, ?> m)) continue;
+                    Object parts = m.get("parts");
+                    totalClips += (parts instanceof List<?> pl && !pl.isEmpty()) ? pl.size() : 1;
                 }
-                log.info("Nguồn video để cắt đoạn: {}", segSourcePath);
+                final boolean reuseSource = totalClips > 1;
 
-                Object partsObj = segMap.get("parts");
-                if (partsObj instanceof List<?> partsList && !partsList.isEmpty()) {
-                    for (Object pObj : partsList) {
-                        if (!(pObj instanceof Map<?, ?> rawPMap)) continue;
-                        @SuppressWarnings("unchecked")
-                        Map<String, Object> pMap = (Map<String, Object>) rawPMap;
-                        String rawRelFile = pMap.get("file") != null ? String.valueOf(pMap.get("file")) : "";
-                        String relFile = sanitizeRelativeClipPath(rawRelFile, "part_" + (successCount + 1) + ".mp4");
-                        double start = pMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
-                        double end = pMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
+                for (Object segObj : rawSegments) {
+                    if (!(segObj instanceof Map<?, ?> rawMap)) continue;
+                    @SuppressWarnings("unchecked")
+                    Map<String, Object> segMap = (Map<String, Object>) rawMap;
 
-                        File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                        log.info("Đang thực hiện cắt clip: {} [{} -> {}]", relFile, start, end);
-                        CutResult cutResult = videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
+                    String segVideoName = firstNonBlankString(segMap.get("videoName"), videoName);
+                    String segVideoHash = firstNonBlankString(segMap.get("videoHash"), defaultVideoHash);
+                    String segVideoUrl = firstNonBlankString(segMap.get("videoUrl"), defaultVideoUrl);
 
-                        if (cutResult.success()) {
-                            successCount++;
-                            renderedFiles.add(Map.of(
-                                "file", relFile,
-                                "sizeBytes", cutResult.outputSizeBytes(),
-                                "executionMs", cutResult.executionTimeMs(),
-                                "path", outFile.getAbsolutePath()
-                            ));
+                    // F23: dựng cue của RIÊNG nguồn phân đoạn này, một lần cho cả phân đoạn
+                    // (mọi part của cùng phân đoạn dùng chung nguồn nên dùng chung cue).
+                    com.autocut.subtitle.CueBuildResult segCues = null;
+                    if (burnSubtitles || exportSoftSubtitles) {
+                        String segSourceKey = segVideoHash + "|" + segVideoName;
+                        if (cuesBySource.containsKey(segSourceKey)) {
+                            segCues = cuesBySource.get(segSourceKey);
                         } else {
-                            lastCutError = cutResult.errorMessage();
+                            List<Sentence> segSentences = extractRenderSubtitleSentences(
+                                    null, segVideoHash, segVideoName, principal, null, false);
+                            segCues = !segSentences.isEmpty()
+                                    ? com.autocut.subtitle.CueBuilder.build(segSentences)
+                                    : null;
+                            cuesBySource.put(segSourceKey, segCues);
                         }
                     }
-                } else {
-                    String slug = segMap.get("slug") != null ? String.valueOf(segMap.get("slug")) : "clip";
-                    double start = segMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
-                    double end = segMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
-                    String relFile = sanitizeRelativeClipPath(slug + ".mp4", "clip_" + (successCount + 1) + ".mp4");
 
-                    File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
-                    CutResult cutResult = videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
-                    if (cutResult.success()) {
-                        successCount++;
-                        renderedFiles.add(Map.of(
-                            "file", relFile,
-                            "sizeBytes", cutResult.outputSizeBytes(),
-                            "executionMs", cutResult.executionTimeMs(),
-                            "path", outFile.getAbsolutePath()
-                        ));
+                    String segSourcePath = resolveMergeVideoSource(segVideoName, segVideoHash, segVideoUrl);
+                    if (segSourcePath == null || segSourcePath.isBlank()) {
+                        return ResponseEntity.badRequest().body(Map.of(
+                                "status", "ERROR",
+                                "error", "Không tìm thấy video nguồn khớp với '" + abbreviate(segVideoName)
+                                        + "'. Vui lòng kiểm tra hoặc tải video lên trước."));
+                    }
+                    log.info("Nguồn video để cắt đoạn: {}", segSourcePath);
+
+                    // Trước đây đường dẫn này là URL R2, nên MỖI clip lại để ffmpeg
+                    // tải lại toàn bộ video (1,15 GB ≈ 4 phút). Tải một lần ở đây.
+                    final String cutSource = reuseSource
+                            ? materializeRenderSource(segSourcePath, workDir, materializedSources)
+                            : segSourcePath;
+
+                    Object partsObj = segMap.get("parts");
+                    if (partsObj instanceof List<?> partsList && !partsList.isEmpty()) {
+                        int partNo = 0;
+                        for (Object pObj : partsList) {
+                            if (!(pObj instanceof Map<?, ?> rawPMap)) continue;
+                            @SuppressWarnings("unchecked")
+                            Map<String, Object> pMap = (Map<String, Object>) rawPMap;
+                            partNo++;
+                            String rawRelFile = pMap.get("file") != null ? String.valueOf(pMap.get("file")) : "";
+                            String relFile = sanitizeRelativeClipPath(rawRelFile, "part_" + partNo + ".mp4");
+                            double start = pMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
+                            double end = pMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
+
+                            File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
+                            clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end,
+                                    segCues, burnSubtitles, exportSoftSubtitles, subtitleStyle, watermark));
+                        }
                     } else {
-                        lastCutError = cutResult.errorMessage();
+                        String slug = segMap.get("slug") != null ? String.valueOf(segMap.get("slug")) : "clip";
+                        double start = segMap.get("start") instanceof Number n ? n.doubleValue() : 0.0;
+                        double end = segMap.get("end") instanceof Number n ? n.doubleValue() : 0.0;
+                        String relFile = sanitizeRelativeClipPath(slug + ".mp4",
+                                "clip_" + (clips.size() + 1) + ".mp4");
+
+                        File outFile = SafePaths.resolveWithin(outputDir, relFile).toFile();
+                        clips.add(new RenderClip(clips.size(), relFile, outFile, cutSource, start, end,
+                                segCues, burnSubtitles, exportSoftSubtitles, subtitleStyle, watermark));
                     }
                 }
+
+                log.info("Bắt đầu cắt {} clip (song song tối đa {})", clips.size(),
+                        renderCutPool == null ? 1 : "theo cấu hình pool");
+
+                if (renderCutPool == null || clips.size() <= 1) {
+                    // Test dựng controller bằng tay không có pool → chạy tuần tự.
+                    for (RenderClip clip : clips) {
+                        cutRenderClip(clip, clips.size(), done, cutError, totalFastCues);
+                    }
+                } else {
+                    List<java.util.concurrent.Future<?>> futures = new ArrayList<>(clips.size());
+                    for (RenderClip clip : clips) {
+                        futures.add(renderCutPool.submit(
+                                () -> cutRenderClip(clip, clips.size(), done, cutError, totalFastCues)));
+                    }
+                    // Chờ hết rồi mới trả lời: nếu bỏ qua, controller trả response khi
+                    // clip còn đang cắt và người dùng nhận danh sách thiếu file.
+                    for (java.util.concurrent.Future<?> f : futures) {
+                        try {
+                            f.get();
+                        } catch (InterruptedException ie) {
+                            Thread.currentThread().interrupt();
+                            cutError.compareAndSet(null, "Bị ngắt khi đang cắt clip");
+                        } catch (java.util.concurrent.ExecutionException ee) {
+                            Throwable cause = ee.getCause() != null ? ee.getCause() : ee;
+                            cutError.compareAndSet(null, "Cắt clip thất bại: " + cause.getMessage());
+                        }
+                    }
+                }
+
+                // Giữ đúng thứ tự phân đoạn như payload, không phụ thuộc clip nào xong trước.
+                for (int i = 0; i < clips.size(); i++) {
+                    Map<String, Object> entry = done.get(i);
+                    if (entry != null) {
+                        renderedFiles.add(entry);
+                    }
+                }
+                successCount = renderedFiles.size();
+                lastCutError = cutError.get();
+            } finally {
+                deleteQuietly(workDir);
             }
+
 
             if (!rawSegments.isEmpty() && successCount == 0) {
                 String errMsg = (lastCutError != null && !lastCutError.isBlank())
@@ -1910,6 +2553,12 @@ public class VideoController {
             if (combinedFilePath != null) {
                 respMap.put("combinedFile", combinedFilePath);
             }
+            if (totalFastCues.get() > 0) {
+                respMap.put("warnings", List.of(Map.of(
+                        "code", "SUBTITLE_FAST_CUES",
+                        "message", "Có " + totalFastCues.get() + " dòng phụ đề vượt 20 ký tự/giây"
+                )));
+            }
 
             return ResponseEntity.ok(respMap);
         } catch (PathOutsideRootException e) {
@@ -1924,6 +2573,107 @@ public class VideoController {
                 "error", e.getMessage() != null ? e.getMessage() : "Lỗi máy chủ khi cắt video"
             ));
         }
+    }
+
+    private Map<String, Object> cutSingleRenderClip(
+            String segSourcePath,
+            File outFile,
+            String relFile,
+            double start,
+            double end,
+            com.autocut.subtitle.CueBuildResult prebuiltCues,
+            boolean burnSubtitles,
+            boolean exportSoftSubtitles,
+            com.autocut.subtitle.SubtitleStyle subtitleStyle,
+            boolean watermark,
+            int[] fastCueAccumulator,
+            String[] errorAccumulator
+    ) throws IOException {
+        Path outPath = outFile.toPath();
+        if (outPath.getParent() != null) {
+            Files.createDirectories(outPath.getParent());
+        }
+
+        Path softSrtPath = null;
+        String softRelFile = null;
+        Path tempBurnSrt = null;
+        Path burnSrtPath = null;
+
+        try {
+            if ((burnSubtitles || exportSoftSubtitles) && prebuiltCues != null && !prebuiltCues.cues().isEmpty()) {
+                double videoDur = videoCutter.getOrProbeDuration(segSourcePath);
+                double[] padded = videoCutter.calculatePaddedRange(start, end, videoDur);
+                List<com.autocut.subtitle.SubtitleCue> clipped = com.autocut.subtitle.CueBuilder.clipCues(
+                        prebuiltCues.cues(), padded[0], padded[1], 0.0);
+                int fastCount = (int) clipped.stream().filter(com.autocut.subtitle.SubtitleCue::fast).count();
+                fastCueAccumulator[0] = fastCount;
+                String srtContent = com.autocut.subtitle.CueBuilder.toSrt(clipped);
+                if (!srtContent.isBlank()) {
+                    String srtName = SubtitleService.replaceExtensionWithSrt(outPath.getFileName().toString());
+                    if (exportSoftSubtitles) {
+                        softRelFile = SubtitleService.replaceExtensionWithSrt(relFile);
+                        softSrtPath = outPath.resolveSibling(srtName);
+                        Files.writeString(softSrtPath, srtContent, StandardCharsets.UTF_8);
+                        if (burnSubtitles) {
+                            burnSrtPath = softSrtPath;
+                        }
+                    } else if (burnSubtitles) {
+                        tempBurnSrt = outPath.resolveSibling(".burn_" + srtName);
+                        Files.writeString(tempBurnSrt, srtContent, StandardCharsets.UTF_8);
+                        burnSrtPath = tempBurnSrt;
+                    }
+                }
+            }
+
+            CutResult cutResult;
+            if (burnSrtPath != null) {
+                cutResult = watermark
+                        ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end, 0.0, burnSrtPath, subtitleStyle)
+                        : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end, 0.0, burnSrtPath, subtitleStyle);
+            } else {
+                cutResult = watermark
+                        ? videoCutter.cutWithWatermark(segSourcePath, outFile.getAbsolutePath(), start, end)
+                        : videoCutter.cut(segSourcePath, outFile.getAbsolutePath(), start, end);
+            }
+            if (!cutResult.success()) {
+                errorAccumulator[0] = cutResult.errorMessage();
+                return null;
+            }
+            Map<String, Object> item = new LinkedHashMap<>();
+            item.put("file", relFile);
+            item.put("sizeBytes", cutResult.outputSizeBytes());
+            item.put("executionMs", cutResult.executionTimeMs());
+            item.put("path", outFile.getAbsolutePath());
+            if (softSrtPath != null && Files.isRegularFile(softSrtPath)) {
+                item.put("subtitleFile", softRelFile);
+                item.put("subtitlePath", softSrtPath.toAbsolutePath().toString());
+            }
+            return item;
+        } finally {
+            if (tempBurnSrt != null) {
+                try {
+                    Files.deleteIfExists(tempBurnSrt);
+                } catch (IOException ex) {
+                    log.debug("Không xoá được tệp phụ đề tạm {}: {}", tempBurnSrt.getFileName(), ex.getMessage());
+                }
+            }
+        }
+    }
+
+    /**
+     * F02 FR-7 + F23: giải mã đường dẫn tệp kẹp chặt trong thư mục của chính người gọi.
+     * Frontend (normalizeClipPath) thường gửi dạng tương đối "users/<ownerKey>/<lesson>/<file>";
+     * chỉ lược bỏ đúng tiền tố "users/<ownerKey>/" của CHÍNH người gọi, mọi đường dẫn sang user khác đều bị kẹp/chặn.
+     */
+    private static Path resolveWithinUserScope(Path userScope, String ownerKey, String rawPath) {
+        if (rawPath != null && ownerKey != null && !ownerKey.isBlank()) {
+            String normalized = rawPath.trim().replace('\\', '/');
+            String ownPrefix = "users/" + ownerKey + "/";
+            if (normalized.startsWith(ownPrefix)) {
+                return SafePaths.resolveWithin(userScope, normalized.substring(ownPrefix.length()));
+            }
+        }
+        return SafePaths.resolveWithin(userScope, rawPath);
     }
 
     private static boolean isInvalidLessonParam(String lesson) {
@@ -1968,10 +2718,51 @@ public class VideoController {
             @org.springframework.security.core.annotation.AuthenticationPrincipal
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody CutRequestDTO request) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
+        // F02 FR-7: xác thực người gọi trước khi kiểm quyền/libass
+        String ownerKey = ownerFolderKey(principal);
+        if (request != null && request.videoId() != null && accessService != null) {
+            // F23 §6.2: cắt video / ghi phụ đề yêu cầu quyền EDIT (người lạ -> 404 AD-2, VIEWER/REVIEWER -> 403)
+            accessService.require(principal, request.videoId(), com.autocut.auth.Permission.EDIT);
+        } else if (request != null
+                && (request.isBurnSubtitles() || request.isExportSoftSubtitles())
+                && accessService != null && principal != null && !isAdminPrincipal(principal)) {
+            // F02: không cho phép người dùng thường bỏ trống videoId để đọc lậu transcript dùng chung theo tên file
+            Long matchedId = findAccessibleVideoByMetadata(principal, null, request.videoName())
+                    .filter(v -> canEditVideo(principal, v))
+                    .map(VideoEntity::getId)
+                    .orElse(null);
+            if (matchedId == null) {
+                throw new com.autocut.subtitle.SubtitleException(
+                        HttpStatus.NOT_FOUND,
+                        "TRANSCRIPT_NOT_FOUND",
+                        "Không tìm thấy video thuộc quyền chỉnh sửa để xuất phụ đề.");
+            }
+            request = new CutRequestDTO(
+                    request.user(), request.lesson(), request.videoName(), request.totalDuration(),
+                    request.segments(), matchedId, request.burnSubtitles(),
+                    request.subtitleStyle(), request.exportSoftSubtitles());
+        }
+        if (request != null && request.isBurnSubtitles() && !videoCutter.isSubtitlesFilterAvailable()) {
+            throw new com.autocut.subtitle.SubtitleException(
+                    HttpStatus.UNPROCESSABLE_ENTITY,
+                    "FFMPEG_NO_LIBASS",
+                    "FFmpeg trên máy chủ chưa hỗ trợ libass (bộ lọc subtitles) nên không thể ghi cứng phụ đề. Bạn vẫn có thể xuất phụ đề mềm (.srt).");
+        }
         try {
             // F02 FR-7: thư mục output/users/<khoá> lấy từ JWT, không từ body.
-            CutJobResponse response = batchVideoCutService.submitCutJob(request, ownerFolderKey(principal));
+            boolean watermark = requiresWatermark(principal);
+            CutJobResponse response = watermark
+                    ? batchVideoCutService.submitCutJob(request, ownerKey, true)
+                    : batchVideoCutService.submitCutJob(request, ownerKey);
+            // F08: cắt clip là thao tác tốn tài nguyên, phải có dấu vết ai khởi tạo.
+            audit(principal, com.autocut.audit.AuditAction.CUT_JOB_STARTED, "JOB", response.jobId(),
+                    java.util.Map.of(
+                            "lesson", String.valueOf(request.lesson()),
+                            "segments", request.segments() == null ? 0 : request.segments().size()));
             return ResponseEntity.status(HttpStatus.ACCEPTED).body(response);
+        } catch (com.autocut.subtitle.SubtitleException e) {
+            throw e;
         } catch (IllegalArgumentException e) {
             return ResponseEntity.badRequest().body(Map.of("error", e.getMessage()));
         } catch (Exception e) {
@@ -1994,19 +2785,18 @@ public class VideoController {
                                           jakarta.servlet.http.HttpServletResponse response) {
         Path root = outputRoot();
 
-        // F02 FR-7: giới hạn trong output/users/<userId của người gọi>. Trước đây
-        // chỉ kẹp trong output/ nên biết đường dẫn là tải được clip của người khác.
+        // F02 FR-7: giới hạn trong output/users/<userId của người gọi> (hỗ trợ cả prefix
+        // users/<userId>/... do frontend normalizeClipPath gửi lên và file trong combined/).
         String ownerKey = ownerFolderKey(principal);
-        Path userScope = root.resolve("users").resolve(ownerKey);
 
         // F04: trước đây `Paths.get(filePath)` được dùng trước tiên nên
         // ?path=.env trả về nguyên nội dung tệp — lộ toàn bộ key.
         Path target;
         try {
-            target = SafePaths.resolveWithin(userScope, filePath);
+            target = resolveOwnedOutputPath(root, ownerKey, filePath, true);
         } catch (PathOutsideRootException e) {
-            log.warn("Chặn tải clip ngoài thư mục cho phép: input='{}', gốc='{}', ip={}",
-                    abbreviate(filePath), userScope, currentRequestIp());
+            log.warn("Chặn tải clip ngoài thư mục cho phép: input='{}', ip={}",
+                    abbreviate(filePath), currentRequestIp());
             return ResponseEntity.badRequest().build();
         }
 
@@ -2041,23 +2831,30 @@ public class VideoController {
         // chỉ chặn thư mục gốc dùng chung, nên biết đường dẫn là xoá được clip
         // đã xuất của người khác.
         String ownerKey = ownerFolderKey(principal);
-        Path userScope = root.resolve("users").resolve(ownerKey);
+        Path userScope = SafePaths.resolveWithin(root, "users/" + ownerKey);
+        Path combinedDir = SafePaths.resolveWithin(root, "combined");
 
         Path target;
         try {
-            target = SafePaths.resolveWithin(userScope, dirPath).toAbsolutePath().normalize();
+            target = resolveOwnedOutputPath(root, ownerKey, dirPath, true).toAbsolutePath().normalize();
         } catch (PathOutsideRootException e) {
             log.warn("Chặn xoá thư mục ngoài output: input='{}'", abbreviate(dirPath));
             return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Đường dẫn không hợp lệ"));
         }
 
-        Path scopeAbs = userScope.toAbsolutePath().normalize();
-        Path relative = scopeAbs.relativize(target);
-        String firstSegment = relative.getNameCount() > 0 ? relative.getName(0).toString() : "";
-        if (target.equals(scopeAbs) || firstSegment.isBlank()
-                || (relative.getNameCount() < 2 && SHARED_OUTPUT_DIRS.contains(firstSegment))) {
-            log.warn("Chặn xoá thư mục gốc dùng chung trong output: {}", relative);
-            return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Không được xoá thư mục gốc"));
+        if (target.startsWith(combinedDir)) {
+            if (target.equals(combinedDir) || Files.isDirectory(target)) {
+                log.warn("Chặn xoá thư mục gốc dùng chung trong output: {}", dirPath);
+                return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Không được xoá thư mục gốc"));
+            }
+        } else {
+            Path relative = userScope.relativize(target);
+            String firstSegment = relative.getNameCount() > 0 ? relative.getName(0).toString() : "";
+            if (target.equals(userScope) || firstSegment.isBlank()
+                    || (relative.getNameCount() < 2 && SHARED_OUTPUT_DIRS.contains(firstSegment))) {
+                log.warn("Chặn xoá thư mục gốc dùng chung trong output: {}", relative);
+                return ResponseEntity.badRequest().body(Map.of("status", "FAILED", "error", "Không được xoá thư mục gốc"));
+            }
         }
 
         if (!Files.exists(target)) {
@@ -2099,7 +2896,10 @@ public class VideoController {
             return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).build();
         }
 
-        String disposition = dispositionType + "; filename=\"" + fileName + "\"";
+        String disposition = ContentDisposition.builder(dispositionType)
+                .filename(fileName, StandardCharsets.UTF_8)
+                .build()
+                .toString();
         long start = 0;
         long end = length - 1;
         boolean partial = false;
@@ -2141,12 +2941,13 @@ public class VideoController {
             return null;
         }
 
+        String contentType = resolveDownloadContentType(fileName);
         if (partial) {
             end = Math.min(end, length - 1);
             long contentLength = end - start + 1;
 
             response.setStatus(HttpStatus.PARTIAL_CONTENT.value());
-            response.setContentType("video/mp4");
+            response.setContentType(contentType);
             response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
             response.setHeader(HttpHeaders.CONTENT_RANGE, "bytes " + start + "-" + end + "/" + length);
             response.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition);
@@ -2174,7 +2975,7 @@ public class VideoController {
         }
 
         response.setStatus(HttpStatus.OK.value());
-        response.setContentType("video/mp4");
+        response.setContentType(contentType);
         response.setHeader(HttpHeaders.ACCEPT_RANGES, "bytes");
         response.setHeader(HttpHeaders.CONTENT_DISPOSITION, disposition);
         response.setContentLengthLong(length);
@@ -2187,13 +2988,38 @@ public class VideoController {
         return null;
     }
 
+    private static String resolveDownloadContentType(String fileName) {
+        if (fileName == null) {
+            return "video/mp4";
+        }
+        String lower = fileName.toLowerCase(java.util.Locale.ROOT);
+        if (lower.endsWith(".srt")) {
+            return com.autocut.service.SubtitleService.CONTENT_TYPE_SRT;
+        }
+        if (lower.endsWith(".vtt")) {
+            return com.autocut.service.SubtitleService.CONTENT_TYPE_VTT;
+        }
+        return "video/mp4";
+    }
+
     /**
      * API Thăm dò trạng thái tiến trình cắt video theo jobId (Thẻ 3.3).
      */
     @GetMapping("/cut/status")
-    public ResponseEntity<?> getCutJobStatus(@RequestParam("jobId") String jobId) {
+    public ResponseEntity<?> getCutJobStatus(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal
+            com.autocut.auth.AuthPrincipal principal,
+            @RequestParam("jobId") String jobId) {
+        // F02 AD-2: chỉ chủ job mới đọc được. Trước đây ai biết jobId là xem được
+        // trạng thái job của người khác, kèm đường dẫn clip và chapters/report URL.
+        // Không phải chủ thì trả cùng một mã 404 để không lộ jobId nào tồn tại.
         CutJobResponse response = batchVideoCutService.getJobStatus(jobId);
         if (response == null) {
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .body(Map.of("error", "Không tìm thấy tác vụ với mã: " + jobId));
+        }
+        String ownerKey = ownerFolderKey(principal);
+        if (!batchVideoCutService.isJobOwnedBy(jobId, ownerKey)) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND)
                     .body(Map.of("error", "Không tìm thấy tác vụ với mã: " + jobId));
         }
@@ -2220,18 +3046,30 @@ public class VideoController {
         try {
             Path root = outputRoot();
             Path scope = root;
+            String safeUser = "";
             if (user != null && !user.isBlank()) {
-                String safeUser = user.replaceAll("[^a-zA-Z0-9_.-]", "_");
-                scope = scope.resolve("users").resolve(safeUser);
+                safeUser = user.replaceAll("[^a-zA-Z0-9_.-]", "_");
+                scope = SafePaths.resolveWithin(root, "users/" + safeUser);
             }
             Path outputDir = SafePaths.resolveWithin(scope, sanitizeFolderSegment(lesson));
 
             if (paths != null && !paths.isEmpty()) {
                 List<Path> selectedFiles = new ArrayList<>();
+                Set<Path> seenPaths = new LinkedHashSet<>();
                 for (String rawPath : paths) {
-                    Path resolved = SafePaths.resolveWithin(root, rawPath);
+                    Path resolved = resolveOwnedOutputPath(root, safeUser, rawPath, true);
                     if (Files.isRegularFile(resolved) && hasAllowedClipExtension(resolved)) {
-                        selectedFiles.add(resolved);
+                        if (seenPaths.add(resolved)) {
+                            selectedFiles.add(resolved);
+                        }
+                        // F23 FR-8: tự động đóng gói tệp phụ đề mềm .srt cạnh .mp4 vào ZIP nếu tồn tại
+                        String fName = resolved.getFileName().toString();
+                        if (fName.toLowerCase(java.util.Locale.ROOT).endsWith(".mp4")) {
+                            Path siblingSrt = resolved.resolveSibling(SubtitleService.replaceExtensionWithSrt(fName));
+                            if (Files.isRegularFile(siblingSrt) && seenPaths.add(siblingSrt)) {
+                                selectedFiles.add(siblingSrt);
+                            }
+                        }
                     }
                 }
                 if (selectedFiles.isEmpty()) {
@@ -2371,8 +3209,16 @@ public class VideoController {
      * API ghép nối các video thành 1 video tổng hợp (Mục 4 SV1).
      * Hỗ trợ tự động fallback sang Concat Filter khi ghép các video khác nguồn/chuẩn thông số.
      */
+    public ResponseEntity<?> concatVideos(Map<String, Object> payload) {
+        return concatVideos(currentPrincipalOrNull(), payload);
+    }
+
     @PostMapping("/concat")
-    public ResponseEntity<?> concatVideos(@RequestBody Map<String, Object> payload) {
+    public ResponseEntity<?> concatVideos(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal
+            com.autocut.auth.AuthPrincipal principal,
+            @RequestBody Map<String, Object> payload) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
         List<?> rawClips = (List<?>) payload.get("clips");
         if (rawClips == null || rawClips.isEmpty()) {
             return ResponseEntity.badRequest().body(Map.of(
@@ -2423,7 +3269,10 @@ public class VideoController {
         }
 
         File outFile = outputFile.toFile();
-        com.autocut.video.ConcatResult result = videoConcat.concat(clipFiles, outFile, forceReencode);
+        boolean watermark = requiresWatermark(principal);
+        com.autocut.video.ConcatResult result = watermark
+                ? videoConcat.concat(clipFiles, outFile, forceReencode, true)
+                : videoConcat.concat(clipFiles, outFile, forceReencode);
 
         if (result.success()) {
             return ResponseEntity.ok(Map.of(
@@ -2476,11 +3325,13 @@ public class VideoController {
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody(required = false) Map<String, Object> payload,
             @RequestParam(value = "async", defaultValue = "false") boolean async) {
+        requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_EXPORT_VIDEO);
         String ownerKey = ownerFolderKey(principal);
+        final boolean watermark = requiresWatermark(principal);
         if (async || isAsyncPayload(payload)) {
-            return submitAsyncExport(() -> executeMergeSelectedClips(payload, ownerKey));
+            return submitAsyncExport(ownerKey, () -> executeMergeSelectedClips(payload, ownerKey, watermark));
         }
-        return executeMergeSelectedClips(payload, ownerKey);
+        return executeMergeSelectedClips(payload, ownerKey, watermark);
     }
 
     private static boolean isAsyncPayload(Map<String, Object> payload) {
@@ -2488,22 +3339,33 @@ public class VideoController {
     }
 
     @GetMapping("/export-status/{jobId}")
-    public ResponseEntity<?> getExportJobStatus(@PathVariable String jobId) {
+    public ResponseEntity<?> getExportJobStatus(
+            @org.springframework.security.core.annotation.AuthenticationPrincipal
+            com.autocut.auth.AuthPrincipal principal,
+            @PathVariable String jobId) {
         Map<String, Object> job = exportJobs.get(jobId);
-        if (job == null) {
+        // F02 AD-2: không phải chủ job thì trả cùng một mã 404, để không lộ jobId nào tồn tại.
+        if (job == null || !ownerFolderKey(principal).equals(String.valueOf(job.get("_ownerKey")))) {
             return ResponseEntity.status(HttpStatus.NOT_FOUND).body(Map.of(
                     "status", "ERROR",
                     "error", "Không tìm thấy tiến trình export: " + jobId
             ));
         }
-        return ResponseEntity.ok(job);
+        // Bỏ khoá nội bộ trước khi trả ra ngoài.
+        Map<String, Object> publicJob = new LinkedHashMap<>(job);
+        publicJob.remove("_ownerKey");
+        return ResponseEntity.ok(publicJob);
     }
 
-    private ResponseEntity<?> submitAsyncExport(Supplier<ResponseEntity<?>> task) {
+    // package-private để test cùng package dựng được job export thật.
+    ResponseEntity<?> submitAsyncExport(String ownerKey, Supplier<ResponseEntity<?>> task) {
         String jobId = UUID.randomUUID().toString();
         Map<String, Object> initial = new LinkedHashMap<>();
         initial.put("jobId", jobId);
         initial.put("status", "PROCESSING");
+        // F02 AD-2: ghi chủ job ngay khi tạo. Không có khoá này thì /export-status
+        // không phân biệt được ai được đọc, và mọi job export đều đọc chéo được.
+        initial.put("_ownerKey", ownerKey);
         exportJobs.put(jobId, initial);
 
         exportExecutor.submit(() -> {
@@ -2511,6 +3373,7 @@ public class VideoController {
                 ResponseEntity<?> res = task.get();
                 Map<String, Object> done = new LinkedHashMap<>();
                 done.put("jobId", jobId);
+                done.put("_ownerKey", ownerKey);
                 Object body = res.getBody();
                 if (res.getStatusCode().is2xxSuccessful()) {
                     done.put("status", "COMPLETED");
@@ -2528,6 +3391,7 @@ public class VideoController {
                 log.error("Lỗi tiến trình export bất đồng bộ {}: {}", jobId, e.getMessage(), e);
                 Map<String, Object> failed = new LinkedHashMap<>();
                 failed.put("jobId", jobId);
+                failed.put("_ownerKey", ownerKey);
                 failed.put("status", "ERROR");
                 failed.put("error", e.getMessage() != null ? e.getMessage() : "Lỗi máy chủ khi export");
                 exportJobs.put(jobId, failed);
@@ -2546,7 +3410,7 @@ public class VideoController {
      * @param ownerKey khoá thư mục lấy từ JWT — không đọc {@code payload["user"]}
      *                 vì giá trị đó do client gửi.
      */
-    private ResponseEntity<?> executeMergeSelectedClips(Map<String, Object> payload, String ownerKey) {
+    private ResponseEntity<?> executeMergeSelectedClips(Map<String, Object> payload, String ownerKey, boolean watermark) {
         if (payload == null) {
             return ResponseEntity.badRequest().body(Map.of(
                 "status", "ERROR",
@@ -2652,9 +3516,16 @@ public class VideoController {
                 // để file kết quả chứa đúng đoạn người dùng đã chọn (không dài hơn).
                 // Video nguồn là URL từ xa thì vẫn dùng đường cắt có hỗ trợ URL.
                 boolean remoteSource = src.startsWith("http://") || src.startsWith("https://");
-                CutResult cutResult = remoteSource
-                    ? videoCutter.cut(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end())
-                    : videoCutter.cutExact(new File(src), tempClipPath.toFile(), r.start(), r.end());
+                CutResult cutResult;
+                if (remoteSource) {
+                    cutResult = watermark
+                        ? videoCutter.cutWithWatermark(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end())
+                        : videoCutter.cut(src, tempClipPath.toAbsolutePath().toString(), r.start(), r.end());
+                } else {
+                    cutResult = watermark
+                        ? videoCutter.cutExactWithWatermark(new File(src), tempClipPath.toFile(), r.start(), r.end())
+                        : videoCutter.cutExact(new File(src), tempClipPath.toFile(), r.start(), r.end());
+                }
                 if (!cutResult.success()) {
                     return ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR).body(Map.of(
                         "status", "ERROR",
@@ -2714,6 +3585,140 @@ public class VideoController {
             }
         }
         return fallback != null ? fallback : "";
+    }
+
+    /**
+     * Một clip cần cắt trong một lần render — tách ra để cắt song song được.
+     *
+     * <p>Mang theo cả thông tin phụ đề (F23): cue đã dựng sẵn cho nguồn của phân đoạn,
+     * cờ ghi cứng/xuất .srt, kiểu chữ và cờ watermark. Trước đây nhánh phụ đề cắt ngay
+     * trong vòng lặp nên không có chỗ chứa các thông tin này; gom vào record để luồng
+     * cắt song song vẫn ghi cứng phụ đề và ép watermark như luồng tuần tự.
+     */
+    private record RenderClip(int index, String relFile, File outFile, String source,
+                              double start, double end,
+                              com.autocut.subtitle.CueBuildResult cues,
+                              boolean burnSubtitles, boolean exportSoftSubtitles,
+                              com.autocut.subtitle.SubtitleStyle subtitleStyle,
+                              boolean watermark) {
+    }
+
+    /**
+     * Cắt một clip và ghi kết quả vào {@code done} theo đúng vị trí.
+     *
+     * <p>Không ném ra ngoài: lỗi của một clip không được làm chết các clip còn lại —
+     * người dùng vẫn nhận được những clip cắt thành công thay vì mất trắng.
+     */
+    private void cutRenderClip(RenderClip clip, int total,
+                               Map<Integer, Map<String, Object>> done,
+                               java.util.concurrent.atomic.AtomicReference<String> lastError,
+                               java.util.concurrent.atomic.AtomicInteger fastCueCounter) {
+        try {
+            log.info("Đang cắt clip {}/{}: {} [{} -> {}]",
+                    clip.index() + 1, total, clip.relFile(), clip.start(), clip.end());
+
+            // Dùng chung một đường cắt với luồng tuần tự: ghi cứng phụ đề, xuất .srt và
+            // ép watermark nằm trong cutSingleRenderClip, nên luồng song song không thể
+            // lệch hành vi so với luồng đơn.
+            int[] fastAcc = new int[1];
+            String[] errorAcc = new String[1];
+            Map<String, Object> item = cutSingleRenderClip(
+                    clip.source(), clip.outFile(), clip.relFile(), clip.start(), clip.end(),
+                    clip.cues(), clip.burnSubtitles(), clip.exportSoftSubtitles(),
+                    clip.subtitleStyle(), clip.watermark(), fastAcc, errorAcc);
+            fastCueCounter.addAndGet(fastAcc[0]);
+
+            if (item != null) {
+                done.put(clip.index(), item);
+            } else {
+                lastError.compareAndSet(null, errorAcc[0]);
+                log.warn("Cắt clip {} thất bại: {}", clip.relFile(), errorAcc[0]);
+            }
+        } catch (Exception e) {
+            lastError.compareAndSet(null, "Cắt clip " + clip.relFile() + " thất bại: " + e.getMessage());
+            log.warn("Cắt clip {} ném ngoại lệ: {}", clip.relFile(), e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Tải video nguồn từ xa về đĩa MỘT lần cho cả lần render.
+     *
+     * <p>Lý do: ffmpeg đọc trực tiếp URL R2 phải kéo toàn bộ tệp (video 2 giờ ≈ 1,15 GB).
+     * Cắt N clip theo cách cũ là N lần tải, mỗi lần vài phút — đo thực tế 1 clip 16 phút
+     * mất 9 phút, phần lớn là chờ mạng. Tải một lần rồi cắt trên đĩa cũng cho kết quả
+     * cắt y hệt vì VideoCutter dùng cùng tham số cho nguồn local và remote.
+     *
+     * <p>Nếu tải lỗi thì trả lại URL để vẫn cắt được như trước, chỉ chậm hơn.
+     */
+    private String materializeRenderSource(String source, Path workDir, Map<String, String> cache) {
+        if (source == null || source.isBlank() || !com.autocut.video.VideoCutter.isRemoteUrl(source)) {
+            return source;
+        }
+        String cached = cache.get(source);
+        if (cached != null) {
+            return cached;
+        }
+        try {
+            String name = source.substring(source.lastIndexOf('/') + 1);
+            int q = name.indexOf('?');
+            if (q >= 0) {
+                name = name.substring(0, q);
+            }
+            if (!name.contains(".")) {
+                name = name + ".mp4";
+            }
+            Path local = workDir.resolve(name);
+            long t0 = System.currentTimeMillis();
+            log.info("Tải video nguồn về đĩa một lần: {} -> {}", abbreviate(source), local.getFileName());
+            java.net.URLConnection conn = java.net.URI.create(source).toURL().openConnection();
+            conn.setConnectTimeout(30_000);
+            conn.setReadTimeout(120_000);
+            try (java.io.InputStream in = conn.getInputStream()) {
+                Files.copy(in, local, java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+            }
+            log.info("Đã tải nguồn xong trong {} ms ({} bytes)",
+                    System.currentTimeMillis() - t0, Files.size(local));
+            String path = local.toAbsolutePath().toString();
+            cache.put(source, path);
+            return path;
+        } catch (Exception e) {
+            log.warn("Không tải được nguồn {}, sẽ cắt trực tiếp từ URL: {}", abbreviate(source), e.getMessage());
+            return source;
+        }
+    }
+
+    /** Xoá thư mục tạm mà không làm hỏng response nếu xoá lỗi. */
+    private static void deleteQuietly(Path dir) {
+        if (dir == null) {
+            return;
+        }
+        try (java.util.stream.Stream<Path> walk = Files.walk(dir)) {
+            walk.sorted(java.util.Comparator.reverseOrder()).forEach(p -> {
+                try {
+                    Files.deleteIfExists(p);
+                } catch (Exception ignored) {
+                    // Tệp đang bị ffmpeg giữ trên Windows: bỏ qua, OS dọn sau.
+                }
+            });
+        } catch (Exception ignored) {
+            // Không có gì để làm — thư mục tạm sẽ được OS dọn.
+        }
+    }
+
+    /**
+     * Trần thời gian chờ module AI, tính theo độ dài video.
+     *
+     * <p>Số đo thật trên máy này: video 2 giờ (7191 giây) mất 486 giây khi mạng tốt
+     * (0,068× thời lượng), và 14,4 phút khi R2 chậm. Vì vậy cho 0,5× thời lượng, tối
+     * thiểu 20 phút — rộng gấp ~7 lần mức đo được, đủ cho mạng chậm mà vẫn có trần để
+     * không treo vô hạn khi tiến trình thật sự kẹt.
+     */
+    static long analyzeTimeoutMinutes(double durationSeconds) {
+        if (!(durationSeconds > 0)) {          // NaN hoặc <= 0
+            return 20L;
+        }
+        long byDuration = (long) Math.ceil(durationSeconds / 60.0 * 0.5);
+        return Math.max(20L, byDuration);
     }
 
     private String resolveMergeVideoSource(String videoName, String videoHash, String videoUrl) {
@@ -3049,6 +4054,43 @@ public class VideoController {
             return fromCwd;
         }
         return fromProjectRoot;
+    }
+
+    private Path resolveOwnedOutputPath(Path root, String ownerKey, String rawPath, boolean allowCombined) {
+        Path userScope = (ownerKey != null && !ownerKey.isBlank())
+                ? SafePaths.resolveWithin(root, "users/" + ownerKey)
+                : SafePaths.resolveWithin(root, ".");
+        if (rawPath == null || rawPath.isBlank()) {
+            return SafePaths.resolveWithin(userScope, rawPath);
+        }
+
+        String normalized = rawPath.trim().replace('\\', '/');
+        if (ownerKey != null && !ownerKey.isBlank()) {
+            String userPrefix = "users/" + ownerKey + "/";
+            if (normalized.startsWith(userPrefix)) {
+                return SafePaths.resolveWithin(userScope, normalized.substring(userPrefix.length()));
+            }
+        }
+
+        if (allowCombined) {
+            Path combinedDir = SafePaths.resolveWithin(root, "combined");
+            if ("combined".equals(normalized) || "combined/".equals(normalized)) {
+                return combinedDir;
+            }
+            if (normalized.startsWith("combined/")) {
+                return SafePaths.resolveWithin(combinedDir, normalized.substring("combined/".length()));
+            }
+            try {
+                Path candidate = Paths.get(rawPath.trim());
+                if (candidate.isAbsolute() && candidate.toAbsolutePath().normalize().startsWith(combinedDir)) {
+                    return SafePaths.resolveWithin(combinedDir, rawPath);
+                }
+            } catch (java.nio.file.InvalidPathException ignored) {
+                // Để SafePaths xử lý đường dẫn không hợp lệ bên dưới.
+            }
+        }
+
+        return SafePaths.resolveWithin(userScope, rawPath);
     }
 
     private static boolean hasAllowedClipExtension(Path path) {

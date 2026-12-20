@@ -6,12 +6,15 @@ import React, { useState, useEffect, useCallback, useRef } from "react";
 import { useRouter } from "next/navigation";
 import { SegmentsData, Segment, Sentence, TranscriptData, User, JoinedVideoClip, VideoHighlight } from "@/types";
 import { ensureAuthenticated, getCurrentUser } from "@/lib/auth";
+import { hasFeaturePermission, hasVisibilityPermission } from "@/lib/permissions";
 import {
   fetchConfig,
+  fetchVideoSubtitles,
   submitRenderSegments,
   checkCache,
   fetchBackendVideos,
   analyzeVideoWithAutoSync,
+  openAnalyzeProgressStream,
   saveProjectToBackend,
   resolveProtectedStreamUrl,
   mergeSelectedClipsBackend,
@@ -22,6 +25,7 @@ import {
   updateHighlight,
   deleteHighlight,
   exportHighlightReel,
+  fetchVideoPeaks,
   API_BASE,
 } from "@/lib/api";
 import {
@@ -33,6 +37,15 @@ import {
   reconcileSelectedSegmentIds,
 } from "@/lib/mergeSelection";
 import { clearAllTimerRefs } from "@/lib/timerManager";
+import { loadSidebarVisibility, saveSidebarVisibility } from "@/lib/sidebarVisibility";
+import {
+  computeClipProgressRanges,
+  createAnalyzeProgressId,
+  loadAnalysisSpeedRate,
+  mapClipServerProgressToOverall,
+  recordAnalysisSpeedSample,
+} from "@/lib/analysisProgress";
+import { useSmoothAnalysisProgress } from "@/lib/useSmoothAnalysisProgress";
 import { RATE_LIMITED_EVENT, type RateLimitError } from "@/lib/rateLimitFeedback";
 import { syncSingleClipDuration } from "@/lib/playbackSync";
 
@@ -41,7 +54,9 @@ import { StudioHeader } from "@/components/StudioHeader";
 import { DEFAULT_BG_COLOR, applyWebBackgroundColor } from "@/components/ThemeColorPicker";
 import { VideoLibraryColumn, LibraryVideoCard, PASTEL_GRADIENTS } from "@/components/VideoLibraryColumn";
 import { VideoCanvasViewport } from "@/components/VideoCanvasViewport";
+import { HighlightPlayerView } from "@/components/HighlightPlayerView";
 import { AiAssistantChatPanel } from "@/components/AiAssistantChatPanel";
+import { rankHighlightSegments } from "@/lib/highlightReel";
 import { StudioTimeline } from "@/components/StudioTimeline";
 import { SegmentDetailModal } from "@/components/SegmentDetailModal";
 import { ReviewTable } from "@/components/ReviewTable";
@@ -55,7 +70,19 @@ import {
   ProgressModalMode,
   ProgressStep,
 } from "@/components/ExportProgressModal";
-import { RenderedClipItem } from "@/lib/api";
+import { RenderedClipItem, RenderWarningItem } from "@/lib/api";
+import {
+  DEFAULT_SUBTITLE_EXPORT_OPTIONS,
+  SubtitleExportOptions,
+  SubtitleFormat,
+  buildCuesFromSentences,
+  buildSubtitleDownloadFilename,
+  formatCuesToSrt,
+  formatCuesToVtt,
+  mergeRenderWarnings,
+  shiftSentenceTimestamps,
+  triggerTextFileDownload,
+} from "@/lib/subtitles";
 import { VideoLibraryItem } from "@/types";
 import {
   getLibraryVideos,
@@ -65,7 +92,7 @@ import {
 } from "@/lib/videoLibrary";
 import { getVideoBlob } from "@/lib/videoStorage";
 import { recalculateParts, slugify, formatTime, generateSegmentsFromSentences } from "@/lib/utils";
-import { CheckCircle2, AlertCircle } from "lucide-react";
+import { CheckCircle2, AlertCircle, Sparkles, Play } from "lucide-react";
 
 // Dữ liệu chuẩn theo Bài 08 - Ép kiểu dữ liệu Python matching reference image
 const BAI08_SEGMENTS_DATA: SegmentsData = {
@@ -247,7 +274,37 @@ function normalizeTranscript(trans: TranscriptData | undefined, totalDur: number
 export default function Home() {
   const router = useRouter();
   const [currentUser, setCurrentUser] = useState<User | null>(null);
-  const [activeTab, setActiveTab] = useState<"studio" | "table">("studio");
+  const [activeTab, setActiveTab] = useState<"studio" | "table" | "highlight">("studio");
+  const [manualHighlightOverrides, setManualHighlightOverrides] = useState<Record<string, boolean>>({});
+  const [highlightAutoPlayNonce, setHighlightAutoPlayNonce] = useState<number>(0);
+  const [highlightReadyBanner, setHighlightReadyBanner] = useState<{
+    segmentCount: number;
+    highlightCount: number;
+    durationSec: number;
+  } | null>(null);
+
+  const canViewStudio = hasVisibilityPermission(currentUser, "view_studio");
+  const canViewReviewTable = hasVisibilityPermission(currentUser, "view_review_table");
+  const canViewLibrary = hasVisibilityPermission(currentUser, "view_library");
+  const canViewAiChat = hasVisibilityPermission(currentUser, "view_ai_chat");
+  const canViewTimeline = hasVisibilityPermission(currentUser, "view_timeline");
+  const canViewTranscript = hasVisibilityPermission(currentUser, "view_transcript");
+
+  const canUploadVideo = hasFeaturePermission(currentUser, "upload_video");
+  const canAiAnalyze = hasFeaturePermission(currentUser, "ai_analyze");
+  const canAiChat = hasFeaturePermission(currentUser, "ai_chat");
+  const canEditSegments = hasFeaturePermission(currentUser, "edit_segments");
+  const canSaveProject = hasFeaturePermission(currentUser, "save_project");
+  const canExportVideo = hasFeaturePermission(currentUser, "export_video");
+  const canExportJson = hasFeaturePermission(currentUser, "export_json");
+
+  useEffect(() => {
+    if ((activeTab === "studio" || activeTab === "highlight") && !canViewStudio && canViewReviewTable) {
+      setActiveTab("table");
+    } else if (activeTab === "table" && !canViewReviewTable && canViewStudio) {
+      setActiveTab("studio");
+    }
+  }, [activeTab, canViewStudio, canViewReviewTable]);
 
   const [isSessionLoaded, setIsSessionLoaded] = useState<boolean>(false);
   const [data, setData] = useState<SegmentsData>(BAI08_SEGMENTS_DATA);
@@ -266,10 +323,29 @@ export default function Home() {
   const [externalVideoUrl, setExternalVideoUrl] = useState<string | null>("/videos/Bai08_Ep_kieu_du_lieu.mp4");
   const [currentVideoHash, setCurrentVideoHash] = useState<string>("");
   const [currentVideoId, setCurrentVideoId] = useState<number | undefined>(undefined);
+  const [currentVideoVersion, setCurrentVideoVersion] = useState<number | undefined>(undefined);
   const [isLibraryOpen, setIsLibraryOpen] = useState<boolean>(false);
   const [videoLibrary, setVideoLibrary] = useState<VideoLibraryItem[]>([]);
   const [undoStack, setUndoStack] = useState<Segment[][]>([]);
   const [redoStack, setRedoStack] = useState<Segment[][]>([]);
+  const [audioPeaks, setAudioPeaks] = useState<number[]>([]);
+
+  useEffect(() => {
+    if (!isSessionLoaded || !data.lesson) return;
+    let cancelled = false;
+    const userKey = currentUser?.id || currentUser?.username || "admin";
+    fetchVideoPeaks(data.lesson, userKey, data.video).then((res) => {
+      if (cancelled) return;
+      if (res.source === "api" && res.data && Array.isArray(res.data.peaks)) {
+        setAudioPeaks(res.data.peaks);
+      } else {
+        setAudioPeaks([]);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isSessionLoaded, data.lesson, data.video, currentUser?.id, currentUser?.username]);
 
   // Video Library cards on left column
   const [libraryCards, setLibraryCards] = useState<LibraryVideoCard[]>(DEFAULT_LIBRARY_CARDS);
@@ -284,13 +360,20 @@ export default function Home() {
   const [volume, setVolume] = useState<number>(100);
   const [isMuted, setIsMuted] = useState<boolean>(false);
 
-  // AI Analysis States
-  const [isAnalyzing, setIsAnalyzing] = useState<boolean>(false);
-  const [analysisProgress, setAnalysisProgress] = useState<number>(0);
-  const [analysisStep, setAnalysisStep] = useState<string>("");
-  const progressTimerRef = useRef<NodeJS.Timeout | null>(null);
+  // AI Analysis States (Single Source of Truth 60fps Hybrid Progress Engine)
+  const analysisProgressCtrl = useSmoothAnalysisProgress();
+  const {
+    start: startAnalysisProgress,
+    advanceClip: advanceAnalysisClip,
+    reportServerProgress,
+    finish: finishAnalysisProgress,
+    fail: failAnalysisProgress,
+  } = analysisProgressCtrl;
+  const activeProgressStreamCloseRef = useRef<(() => void) | null>(null);
+  const isAnalyzing = analysisProgressCtrl.isRunning;
+  const analysisProgress = analysisProgressCtrl.displayPercent;
+  const analysisStep = analysisProgressCtrl.actionText;
   const renderTimerRef = useRef<NodeJS.Timeout | null>(null);
-  const analyzeTickerRef = useRef<NodeJS.Timeout | null>(null);
   const [isSaving, setIsSaving] = useState<boolean>(false);
 
   // Tiến độ Cắt Video & Tải File Xuất Bản (Export & Analysis Progress Modal)
@@ -303,9 +386,14 @@ export default function Home() {
   const [renderedClips, setRenderedClips] = useState<RenderedClipItem[]>([]);
   const [renderedOutputDir, setRenderedOutputDir] = useState<string>("");
   const [totalRenderedCount, setTotalRenderedCount] = useState<number>(0);
+  const [renderWarnings, setRenderWarnings] = useState<RenderWarningItem[]>([]);
   const [checkedTimelineIds, setCheckedTimelineIds] = useState<string[]>([]);
   const [isSelectingExportSegments, setIsSelectingExportSegments] = useState<boolean>(false);
-  const pendingExportRef = useRef<{ segments: Segment[]; format: "separate" | "merged" } | null>(null);
+  const pendingExportRef = useRef<{
+    segments: Segment[];
+    format: "separate" | "merged";
+    subtitleOptions?: SubtitleExportOptions;
+  } | null>(null);
 
   const handleToggleMute = useCallback(() => {
     setIsMuted((prev) => !prev);
@@ -322,6 +410,8 @@ export default function Home() {
 
   // Theme background color state (Hỗ trợ hơn 16 màu sáng & tối)
   const [themeBgColor, setThemeBgColor] = useState<string>(DEFAULT_BG_COLOR);
+  const [isSidebarVisible, setIsSidebarVisible] = useState<boolean>(true);
+  const [isLibraryVisible, setIsLibraryVisible] = useState<boolean>(true);
 
   useEffect(() => {
     if (typeof window !== "undefined") {
@@ -334,7 +424,26 @@ export default function Home() {
       } catch {
         // ignore
       }
+      const vis = loadSidebarVisibility();
+      setIsSidebarVisible(vis.sidebarVisible);
+      setIsLibraryVisible(vis.libraryVisible);
     }
+  }, []);
+
+  const handleToggleSidebar = useCallback(() => {
+    setIsSidebarVisible((prev) => {
+      const next = !prev;
+      saveSidebarVisibility("sidebar", next);
+      return next;
+    });
+  }, []);
+
+  const handleToggleLibrary = useCallback(() => {
+    setIsLibraryVisible((prev) => {
+      const next = !prev;
+      saveSidebarVisibility("library", next);
+      return next;
+    });
   }, []);
 
   const showToast = useCallback((type: "success" | "error" | "info", message: string) => {
@@ -383,7 +492,9 @@ export default function Home() {
     });
     return () => {
       active = false;
-      clearAllTimerRefs([progressTimerRef, renderTimerRef, analyzeTickerRef]);
+      activeProgressStreamCloseRef.current?.();
+      activeProgressStreamCloseRef.current = null;
+      clearAllTimerRefs([renderTimerRef]);
     };
   }, [router]);
 
@@ -420,14 +531,33 @@ export default function Home() {
               if (restoredVidId !== undefined) {
                 setCurrentVideoId(restoredVidId);
               }
+              let restoredVidVersion: number | undefined = undefined;
+              if (typeof saved.version === "number") {
+                restoredVidVersion = saved.version;
+              } else if (typeof saved.data?.version === "number") {
+                restoredVidVersion = saved.data.version;
+              }
+              if (restoredVidVersion !== undefined) {
+                setCurrentVideoVersion(restoredVidVersion);
+              }
 
               setData({
                 ...saved.data,
                 videoId: restoredVidId ?? saved.data?.videoId,
+                version: restoredVidVersion ?? saved.data?.version,
                 segments: validSegments.length > 0 ? validSegments : saved.data.segments
               });
               restoredVideoName = saved.data.video;
               restoredTotalDur = totalDur;
+
+              // Khôi phục highlight người dùng đã ghim (trước đây mất khi tải lại).
+              if (saved.manualHighlights
+                  && typeof saved.manualHighlights === "object"
+                  && !Array.isArray(saved.manualHighlights)) {
+                setManualHighlightOverrides(
+                  saved.manualHighlights as Record<string, boolean>
+                );
+              }
               if (saved.transcript) {
                 setTranscript(normalizeTranscript(saved.transcript, totalDur));
               }
@@ -624,11 +754,14 @@ export default function Home() {
 
     try {
       const activeVidId = data.videoId ?? currentVideoId;
+      const activeVidVersion = data.version ?? currentVideoVersion;
       const sessionData = {
         videoId: activeVidId,
+        version: activeVidVersion,
         data: {
           ...data,
           videoId: activeVidId,
+          version: activeVidVersion,
         },
         transcript,
         externalVideoUrl,
@@ -636,6 +769,9 @@ export default function Home() {
         activeSegmentId,
         currentTime,
         joinedVideos,
+        // Highlight người dùng tự ghim phải sống qua lần tải lại trang. Trước đây
+        // chỉ nằm trong useState nên F5 là mất sạch.
+        manualHighlights: manualHighlightOverrides,
       };
       localStorage.setItem("autocut_active_session", JSON.stringify(sessionData));
     } catch (e) {
@@ -645,12 +781,14 @@ export default function Home() {
     isSessionLoaded,
     data,
     currentVideoId,
+    currentVideoVersion,
     transcript,
     externalVideoUrl,
     currentVideoHash,
     activeSegmentId,
     currentTime,
     joinedVideos,
+    manualHighlightOverrides,
   ]);
 
   // Segment modifications with Undo history
@@ -838,22 +976,62 @@ export default function Home() {
     try {
       const totalDur = data.segments.reduce((max, s) => Math.max(max, s.end), 0) || 120;
       const payload = {
+        videoId: data.videoId ?? currentVideoId,
+        version: data.version ?? currentVideoVersion,
         user: currentUser?.id || currentUser?.username || "admin",
         lesson: data.lesson || data.video.replace(/\.[^/.]+$/, ""),
         video: data.video,
         videoUrl: String(externalVideoUrl || (data as unknown as Record<string, unknown>).videoUrl || ""),
         duration: totalDur,
         segments: data.segments,
+        transcript: transcript?.sentences?.length ? transcript : undefined,
         mode: data.mode,
         reviewed: data.reviewed,
       };
 
       const res = await saveProjectToBackend(payload);
-      if (res.source === "api" && res.data) {
+      if (res.status === 409 && res.data) {
+        const latestVer = typeof res.data.latestVersion === "number" ? res.data.latestVersion : undefined;
+        if (latestVer !== undefined) {
+          setCurrentVideoVersion(latestVer);
+        }
+        const latestSegs = Array.isArray(res.data.latestSegments)
+          ? (res.data.latestSegments as Segment[])
+          : null;
+        const latestProj = res.data.latestProject;
+        setData((prev) => ({
+          ...prev,
+          videoId: res.data?.videoId ?? prev.videoId,
+          version: latestVer ?? prev.version,
+          lesson: typeof latestProj?.lesson === "string" ? latestProj.lesson : prev.lesson,
+          mode: typeof latestProj?.mode === "string" ? latestProj.mode : prev.mode,
+          reviewed: typeof latestProj?.reviewed === "boolean" ? latestProj.reviewed : prev.reviewed,
+          segments: latestSegs ?? prev.segments,
+        }));
+        showToast(
+          "error",
+          res.error ||
+          `Phiên bản dự án đã cũ. Đã đồng bộ lại bản mới nhất${latestVer !== undefined ? ` (v${latestVer})` : ""} từ máy chủ.`
+        );
+      } else if (res.source === "api" && res.data) {
+        if (typeof res.data.videoId === "number") {
+          setCurrentVideoId(res.data.videoId);
+        }
+        if (typeof res.data.version === "number") {
+          setCurrentVideoVersion(res.data.version);
+        }
+        setData((prev) => ({
+          ...prev,
+          videoId: res.data?.videoId ?? prev.videoId,
+          version: res.data?.version ?? prev.version,
+        }));
         showToast(
           "success",
           `Đã lưu dự án thành công cho user: ${payload.user}!${res.data.cloudUrl ? " Đã đồng bộ Cloudflare R2." : ""}`
         );
+      } else if (res.error) {
+        // Có lỗi thật từ server (401/403/500...): báo cho người dùng, không giả vờ thành công.
+        showToast("error", res.error);
       } else {
         showToast("info", "Đã lưu dự án vào bộ nhớ cục bộ.");
       }
@@ -862,18 +1040,20 @@ export default function Home() {
     } finally {
       setIsSaving(false);
     }
-  }, [currentUser, data, externalVideoUrl, isSaving, showToast]);
+  }, [currentUser, currentVideoId, currentVideoVersion, data, externalVideoUrl, isSaving, showToast, transcript]);
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
         e.preventDefault();
-        handleSaveProject();
+        if (canSaveProject) {
+          handleSaveProject();
+        }
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [handleSaveProject]);
+  }, [handleSaveProject, canSaveProject]);
 
   const syncLocalVideoBlob = async (
     syncedByName: Map<string, { sha256: string; cloudUrl?: string }>,
@@ -907,6 +1087,7 @@ export default function Home() {
     pendingExportRef.current = null;
     const targetSegments = exportPlan?.segments?.length ? exportPlan.segments : data.segments;
     const exportFormat = exportPlan?.format ?? "separate";
+    const subtitleOptions = exportPlan?.subtitleOptions ?? DEFAULT_SUBTITLE_EXPORT_OPTIONS;
 
     if (targetSegments.length === 0) {
       showToast("info", "Chưa có phân đoạn nào để xuất!");
@@ -922,6 +1103,7 @@ export default function Home() {
     setRenderedClips([]);
     setRenderedOutputDir("");
     setTotalRenderedCount(0);
+    setRenderWarnings([]);
     setProgressActionText(`Đang chuẩn bị cắt ${targetSegments.length} phân đoạn đã chọn...`);
 
     const initialSteps: ProgressStep[] = [
@@ -931,6 +1113,8 @@ export default function Home() {
         description:
           exportFormat === "merged"
             ? "Cắt chính xác từng đoạn và ghép thành 1 video MP4 duy nhất."
+            : subtitleOptions.burnSubtitles
+            ? "Ghi cứng phụ đề tiếng Việt vào khung hình bằng FFmpeg (re-encode)."
             : "Ưu tiên Stream Copy (-c copy) để cắt siêu tốc từng đoạn, chỉ xử lý các đoạn đã chọn.",
         status: "running",
       },
@@ -978,8 +1162,8 @@ export default function Home() {
           s.id === "step-plan"
             ? { ...s, status: "completed" }
             : s.id === "step-cut"
-            ? { ...s, status: "running" }
-            : s
+              ? { ...s, status: "running" }
+              : s
         )
       );
 
@@ -1068,6 +1252,13 @@ export default function Home() {
             videoUrl: topSynced?.cloudUrl || externalVideoUrl || undefined,
             autoConcat: false,
             reviewed: true,
+            burnSubtitles: subtitleOptions.burnSubtitles,
+            subtitleStyle: subtitleOptions.subtitleStyle,
+            exportSoftSubtitles: subtitleOptions.exportSoftSubtitles,
+            transcript:
+              (subtitleOptions.burnSubtitles || subtitleOptions.exportSoftSubtitles) && transcript
+                ? transcript
+                : undefined,
             segments: [enrichedSeg],
           });
 
@@ -1093,6 +1284,9 @@ export default function Home() {
           }
           if (result.outputDirectory) {
             setRenderedOutputDir(result.outputDirectory);
+          }
+          if (result.warnings && result.warnings.length > 0) {
+            setRenderWarnings((prev) => mergeRenderWarnings(prev, result.warnings || []));
           }
           setProgressActionText(
             `Đã xong ${completedCount}/${mappedAll.length} phân đoạn...`
@@ -1150,21 +1344,67 @@ export default function Home() {
     setRenderedClips([]);
     setRenderedOutputDir("");
     setTotalRenderedCount(0);
+    setRenderWarnings([]);
     setIsProgressModalOpen(true);
   };
 
   const handleStartSelectedExport = (
     selectedIds: string[],
-    exportFormat: "separate" | "merged"
+    exportFormat: "separate" | "merged",
+    subtitleOptions: SubtitleExportOptions = DEFAULT_SUBTITLE_EXPORT_OPTIONS
   ) => {
     const chosen = getCheckedSegmentsInOrder(data.segments, selectedIds);
     if (chosen.length === 0) {
       showToast("info", "Vui lòng chọn ít nhất 1 phân đoạn để Export!");
       return;
     }
-    pendingExportRef.current = { segments: chosen, format: exportFormat };
+    pendingExportRef.current = { segments: chosen, format: exportFormat, subtitleOptions };
     setIsSelectingExportSegments(false);
     void handleRender();
+  };
+
+  const hasSubtitleTranscript = Boolean(
+    (transcript?.sentences && transcript.sentences.length > 0) ||
+      (data.videoId && data.mode !== "raw")
+  );
+
+  const handleDownloadSubtitles = async (format: SubtitleFormat) => {
+    const hasLocalTranscript = Boolean(transcript?.sentences && transcript.sentences.length > 0);
+    if (!hasSubtitleTranscript && !hasLocalTranscript) {
+      showToast("info", "Chưa có dữ liệu transcript để xuất phụ đề. Hãy chạy Phân tích AI trước.");
+      return;
+    }
+
+    let content = "";
+    let apiStatus: number | undefined;
+    if (data.videoId && data.mode !== "raw") {
+      const apiRes = await fetchVideoSubtitles(data.videoId, format);
+      apiStatus = apiRes.status;
+      if (apiRes.source === "api" && apiRes.data && apiRes.data.trim()) {
+        content = apiRes.data;
+      }
+    }
+
+    if (!content && hasLocalTranscript && transcript) {
+      const built = buildCuesFromSentences(transcript.sentences);
+      content = format === "vtt" ? formatCuesToVtt(built.cues) : formatCuesToSrt(built.cues);
+    }
+
+    if (!content) {
+      showToast(
+        "error",
+        apiStatus === 404
+          ? "Video chưa có transcript để tạo phụ đề. Hãy chạy Phân tích AI trước."
+          : "Không tạo được nội dung phụ đề từ transcript hiện tại."
+      );
+      return;
+    }
+
+    const fileName = buildSubtitleDownloadFilename(data.video || data.lesson, format);
+    const mimeType =
+      format === "vtt" ? "text/vtt;charset=utf-8" : "application/x-subrip;charset=utf-8";
+    triggerTextFileDownload(content, fileName, mimeType);
+    showToast("success", `Đã tải tệp phụ đề ${fileName}`);
   };
 
   const handleMergeSelectedClips = (selectedSegments: Segment[]): boolean => {
@@ -1255,6 +1495,7 @@ export default function Home() {
     const authorizedUrl = await resolveProtectedStreamUrl(newVideo.url);
     setExternalVideoUrl(authorizedUrl);
     setCurrentVideoId(newVideo.videoId);
+    setCurrentVideoVersion(newVideo.segmentsData?.version);
     if (newVideo.sha256) {
       setCurrentVideoHash(newVideo.sha256);
     } else {
@@ -1311,6 +1552,19 @@ export default function Home() {
       setUndoStack([]);
       setRedoStack([]);
       setCheckedTimelineIds([]);
+      setManualHighlightOverrides({});
+      const uploadHighlights = rankHighlightSegments(
+        newVideo.segmentsData.segments,
+        newVideo.transcript
+      ).highlights;
+      setHighlightReadyBanner({
+        segmentCount: newVideo.segmentsData.segments.length,
+        highlightCount: uploadHighlights.length,
+        durationSec: uploadHighlights.reduce(
+          (sum, h) => sum + Math.max(0, h.segment.end - h.segment.start),
+          0
+        ),
+      });
       setCurrentTime(0);
       setIsPlaying(true);
 
@@ -1345,6 +1599,8 @@ export default function Home() {
     };
 
     // Đặt mode = "raw" (Chưa phân tích)
+    setManualHighlightOverrides({});
+    setHighlightReadyBanner(null);
     setData({
       videoId: newVideo.videoId,
       video: newVideo.name,
@@ -1425,142 +1681,39 @@ export default function Home() {
 
   const handleAnalyzeAI = useCallback(async (forceRefresh: boolean = false) => {
     const shouldForce = forceRefresh === true;
-    setIsAnalyzing(true);
-    setAnalysisProgress(5);
-    setAnalysisStep(
-      shouldForce
-        ? "Đang chạy lại AI từ đầu (bỏ qua cache, yêu cầu bóc băng & phân đoạn thật)..."
-        : "Đang kết nối AI Engine & trích xuất đặc trưng âm thanh..."
+    const totalSecs = Math.max(
+      5,
+      data.segments.reduce((max, s) => Math.max(max, s.end), 0)
     );
 
-    if (progressTimerRef.current) clearInterval(progressTimerRef.current);
-    if (analyzeTickerRef.current) clearInterval(analyzeTickerRef.current);
-    const startTime = Date.now();
-    progressTimerRef.current = setInterval(() => {
-      const elapsed = (Date.now() - startTime) / 1000;
-      setAnalysisProgress((prev) => {
-        let target = prev;
-        if (elapsed < 3) {
-          target = Math.min(25, 5 + elapsed * 6.5);
-          setAnalysisStep("Đang tách âm thanh & gọi Whisper STT nhận diện lời thoại...");
-        } else if (elapsed < 8) {
-          target = Math.min(55, 25 + (elapsed - 3) * 6);
-          setAnalysisStep("Whisper hoàn tất, Gemini đang sửa chính tả & tách câu đơn...");
-        } else if (elapsed < 14) {
-          target = Math.min(78, 55 + (elapsed - 8) * 3.8);
-          setAnalysisStep("Gemini đang phân tích ngữ nghĩa & chia đoạn theo chủ đề...");
-        } else if (elapsed < 20) {
-          target = Math.min(92, 78 + (elapsed - 14) * 2.3);
-          setAnalysisStep("Đang tối ưu độ dài phân đoạn (< 7 phút) & đồng bộ hóa...");
-        } else {
-          target = Math.min(96, 92 + (elapsed - 20) * 0.4);
-          setAnalysisStep("Đang hoàn tất lưu file phân đoạn và chuẩn bị hiển thị...");
-        }
-        return Number(target.toFixed(1));
-      });
-    }, 200);
+    // Danh sách toàn bộ các video trên Timeline cần phân tích
+    const clipsToAnalyze: JoinedVideoClip[] =
+      joinedVideos && joinedVideos.length > 0
+        ? joinedVideos
+        : [
+          {
+            id: `clip_${Date.now()}`,
+            title: data.lesson,
+            fileName: data.video,
+            url: externalVideoUrl || "",
+            duration: totalSecs,
+            startOffset: 0,
+            endOffset: totalSecs,
+          },
+        ];
+
+    const clipDurationsSec = clipsToAnalyze.map((c) => Math.max(1, c.duration || 0));
+    const clipRanges = computeClipProgressRanges(clipDurationsSec, loadAnalysisSpeedRate());
 
     setIsProgressModalOpen(true);
     setProgressModalMode("analyze");
-    setProgressPercent(15);
-    setProgressError(null);
-    setProgressActionText("Đang kiểm định cấu trúc media và trích xuất audio qua ffprobe...");
+    startAnalysisProgress({
+      clipDurationsSec,
+      forceRefresh: shouldForce,
+    });
 
-    const initialSteps: ProgressStep[] = [
-      {
-        id: "step-probe",
-        title: "1. Kiểm tra cấu trúc media & ffprobe",
-        description: "Xác thực codec video, luồng âm thanh và thời lượng tổng thể.",
-        status: "running",
-      },
-      {
-        id: "step-whisper",
-        title: "2. Nhận dạng giọng nói (Whisper Speech-to-Text)",
-        description: "Trích xuất audio và nhận diện từng câu thoại chính xác theo dấu thời gian cho toàn bộ video.",
-        status: "pending",
-      },
-      {
-        id: "step-segment",
-        title: "3. Phân đoạn chủ đề AI & kẹp mốc thời gian",
-        description: "Phân tích ngữ nghĩa để chia bài học thành các phân đoạn logic trên Timeline.",
-        status: "pending",
-      },
-      {
-        id: "step-sync",
-        title: "4. Đồng bộ dữ liệu lên Timeline Studio",
-        description: "Khởi tạo các khối phân đoạn và sẵn sàng biên tập.",
-        status: "pending",
-      },
-    ];
-    setProgressSteps(initialSteps);
-
-    let tickerP = 15;
-    analyzeTickerRef.current = setInterval(() => {
-      tickerP = Math.min(85, tickerP + Math.floor(Math.random() * 8) + 4);
-      setProgressPercent(tickerP);
-      if (tickerP >= 30 && tickerP < 60) {
-        setProgressActionText("Đang bóc băng lời thoại bằng mô hình Whisper cho từng video...");
-        setProgressSteps((prev) =>
-          prev.map((s) => {
-            if (s.id === "step-probe") return { ...s, status: "completed" };
-            if (s.id === "step-whisper") return { ...s, status: "running" };
-            return s;
-          })
-        );
-      } else if (tickerP >= 60) {
-        setProgressActionText("Đang phân chia chủ đề AI và đồng bộ mốc thời gian nối tiếp...");
-        setProgressSteps((prev) =>
-          prev.map((s) => {
-            if (s.id === "step-probe" || s.id === "step-whisper") return { ...s, status: "completed" };
-            if (s.id === "step-segment") return { ...s, status: "running" };
-            return s;
-          })
-        );
-      }
-    }, 600);
-
+    let analysisSettled = false;
     try {
-      const totalSecs = Math.max(
-        5,
-        data.segments.reduce((max, s) => Math.max(max, s.end), 0)
-      );
-
-      const finalizeAnalysisSuccess = async (segCount: number, sentCount: number) => {
-        if (analyzeTickerRef.current) {
-          clearInterval(analyzeTickerRef.current);
-          analyzeTickerRef.current = null;
-        }
-        if (progressTimerRef.current) {
-          clearInterval(progressTimerRef.current);
-          progressTimerRef.current = null;
-        }
-        setAnalysisProgress(100);
-        setAnalysisStep("✓ Hoàn tất phân tích AI 100%!");
-        setProgressPercent(100);
-        setProgressActionText(`Đã hoàn tất phân tích ${segCount} phân đoạn và bóc băng ${sentCount} câu thoại!`);
-        setProgressSteps((prev) => prev.map((s) => ({ ...s, status: "completed" })));
-        await new Promise((r) => setTimeout(r, 450));
-        setIsAnalyzing(false);
-        setAnalysisProgress(0);
-        setAnalysisStep("");
-      };
-
-      // Danh sách toàn bộ các video trên Timeline cần phân tích
-      const clipsToAnalyze: JoinedVideoClip[] =
-        joinedVideos && joinedVideos.length > 0
-          ? joinedVideos
-          : [
-            {
-              id: `clip_${Date.now()}`,
-              title: data.lesson,
-              fileName: data.video,
-              url: externalVideoUrl || "",
-              duration: totalSecs,
-              startOffset: 0,
-              endOffset: totalSecs,
-            },
-          ];
-
       const libVideos = getLibraryVideos();
       const analyzedClipsData: Array<{
         clip: JoinedVideoClip;
@@ -1569,15 +1722,44 @@ export default function Home() {
       }> = [];
 
       for (let i = 0; i < clipsToAnalyze.length; i++) {
+        const clipStartMs = Date.now();
+        if (i > 0) {
+          advanceAnalysisClip(i);
+        }
         const clip = clipsToAnalyze[i];
         const clipDur = Math.max(1, clip.duration || 0);
         let clipSentences: Sentence[] = [];
         let clipSegments: Segment[] = [];
 
         // 1. ƯU TIÊN SỐ 1: Gọi trực tiếp Backend AI Spring Boot (/api/video/analyze) để chạy Gemini Segmenter
-        // Nếu uploads/ thiếu tệp nhưng trình duyệt còn giữ video trong IndexedDB, tự động đồng bộ lên Backend rồi thử lại.
+        // Kèm kênh SSE xác thực bằng vé ngắn hạn (AD-4), mở sau khi bắn POST /analyze và tự xoay phiên khi auto-sync retry.
         const videoUrlToSend = clip.url || externalVideoUrl || undefined;
         let backendHttpError: string | null = null;
+        const clipRange = clipRanges[i] ?? { start: 0, end: 96, estimatedSec: 30 };
+        const clipPrefix = clipsToAnalyze.length > 1 ? `[Video ${i + 1}/${clipsToAnalyze.length}] ` : "";
+        let closeProgressStream: () => void = () => { };
+        const openClipProgressStream = (sessionProgressId: string) => {
+          closeProgressStream();
+          activeProgressStreamCloseRef.current?.();
+          const nextClose = openAnalyzeProgressStream(sessionProgressId, {
+            onProgress: (ev) => {
+              const mapped = mapClipServerProgressToOverall(
+                ev.percent,
+                clipRange,
+                ev.stageEnd,
+                ev.stage
+              );
+              reportServerProgress({
+                stage: ev.stage,
+                percent: mapped.percent,
+                stageEnd: mapped.stageEnd,
+                message: ev.message ? `${clipPrefix}${ev.message}` : undefined,
+              });
+            },
+          });
+          closeProgressStream = nextClose;
+          activeProgressStreamCloseRef.current = nextClose;
+        };
 
         try {
           const clipHash =
@@ -1590,6 +1772,8 @@ export default function Home() {
             hash: clipHash || undefined,
             force: shouldForce,
             url: videoUrlToSend,
+            createProgressId: createAnalyzeProgressId,
+            onProgressSession: openClipProgressStream,
             getLocalBlob: () => getVideoBlob(clip.fileName),
           });
           if (syncResult.syncedHash && syncResult.syncedHash !== currentVideoHash) {
@@ -1612,17 +1796,22 @@ export default function Home() {
           ) {
             clipSegments = res.data.segmentsData.segments;
             clipSentences = res.data.transcript?.sentences || [];
+            recordAnalysisSpeedSample(clipDur, (Date.now() - clipStartMs) / 1000);
           } else if (res.status !== undefined) {
             backendHttpError = res.error || `Backend AI trả về lỗi HTTP ${res.status}`;
           }
         } catch (backendErr) {
           console.warn(`Backend AI warning cho video "${clip.fileName}":`, backendErr);
+        } finally {
+          closeProgressStream();
+          if (activeProgressStreamCloseRef.current === closeProgressStream) {
+            activeProgressStreamCloseRef.current = null;
+          }
         }
 
         if (clipSegments.length === 0 && backendHttpError) {
-          setProgressPercent(100);
-          setProgressError(backendHttpError);
-          setProgressActionText("Phân tích AI trên Backend gặp lỗi.");
+          analysisSettled = true;
+          failAnalysisProgress(backendHttpError, "Phân tích AI trên Backend gặp lỗi.");
           showToast("error", `❌ Lỗi phân tích AI: ${backendHttpError}`);
           return;
         }
@@ -1809,7 +1998,24 @@ export default function Home() {
       setLibraryCards(syncLibraryCardsFromLibrary(getLibraryVideos()));
       setUndoStack([]);
       setRedoStack([]);
-      finalizeAnalysisSuccess(normalizedSegs.length, allSentences.length);
+      setManualHighlightOverrides({});
+      const nextHighlights = rankHighlightSegments(normalizedSegs, {
+        video: data.video,
+        duration: calculatedTotal,
+        sentences: allSentences,
+      }).highlights;
+      setHighlightReadyBanner({
+        segmentCount: normalizedSegs.length,
+        highlightCount: nextHighlights.length,
+        durationSec: nextHighlights.reduce(
+          (sum, h) => sum + Math.max(0, h.segment.end - h.segment.start),
+          0
+        ),
+      });
+      analysisSettled = true;
+      await finishAnalysisProgress(
+        `Đã hoàn tất phân tích ${normalizedSegs.length} phân đoạn và bóc băng ${allSentences.length} câu thoại!`
+      );
 
       showToast(
         "success",
@@ -1817,16 +2023,29 @@ export default function Home() {
       );
     } catch (err) {
       console.error("Lỗi trong quá trình phân tích AI:", err);
-      setProgressError(err instanceof Error ? err.message : "Đã có lỗi xảy ra khi phân tích AI");
+      const errMsg = err instanceof Error ? err.message : "Đã có lỗi xảy ra khi phân tích AI";
+      analysisSettled = true;
+      failAnalysisProgress(errMsg, "Phân tích AI gặp lỗi.");
       showToast("error", `Lỗi phân tích AI: ${err instanceof Error ? err.message : "Thất bại"}`);
     } finally {
-      if (progressTimerRef.current) clearInterval(progressTimerRef.current);
-      if (analyzeTickerRef.current) clearInterval(analyzeTickerRef.current);
-      progressTimerRef.current = null;
-      analyzeTickerRef.current = null;
-      setIsAnalyzing(false);
+      activeProgressStreamCloseRef.current?.();
+      activeProgressStreamCloseRef.current = null;
+      if (!analysisSettled) {
+        failAnalysisProgress("Tiến trình phân tích AI đã bị ngắt giữa chừng.");
+      }
     }
-  }, [joinedVideos, data, externalVideoUrl, currentVideoHash, showToast]);
+  }, [
+    joinedVideos,
+    data,
+    externalVideoUrl,
+    currentVideoHash,
+    showToast,
+    startAnalysisProgress,
+    advanceAnalysisClip,
+    reportServerProgress,
+    finishAnalysisProgress,
+    failAnalysisProgress,
+  ]);
 
   const handleStartAnalyzeAI = useCallback(() => {
     void handleAnalyzeAI(false);
@@ -2020,12 +2239,9 @@ export default function Home() {
 
       if (appendTranscript?.sentences && appendTranscript.sentences.length > 0) {
         const existingCount = transcript?.sentences?.length || 0;
-        const shifted = appendTranscript.sentences.map((sent, idx) => ({
-          ...sent,
-          id: `S${String(existingCount + idx + 1).padStart(4, "0")}`,
-          start: Number((offset + sent.start).toFixed(1)),
-          end: Number((offset + sent.end).toFixed(1)),
-        }));
+        const shifted = appendTranscript.sentences.map((sent, idx) =>
+          shiftSentenceTimestamps(sent, offset, `S${String(existingCount + idx + 1).padStart(4, "0")}`)
+        );
 
         setTranscript((prev) => ({
           video: combinedVideo,
@@ -2067,12 +2283,9 @@ export default function Home() {
                   const baseSentences = (prev?.sentences || []).filter(
                     (s) => s.start < offset || s.start >= offset + appendDuration
                   );
-                  const shifted = fetchedSentences.map((sent, idx) => ({
-                    ...sent,
-                    id: `S${String(baseSentences.length + idx + 1).padStart(4, "0")}`,
-                    start: Number((offset + sent.start).toFixed(1)),
-                    end: Number((offset + sent.end).toFixed(1)),
-                  }));
+                  const shifted = fetchedSentences.map((sent, idx) =>
+                    shiftSentenceTimestamps(sent, offset, `S${String(baseSentences.length + idx + 1).padStart(4, "0")}`)
+                  );
                   return {
                     video: combinedVideo,
                     duration: Number((offset + appendDuration).toFixed(1)),
@@ -2139,10 +2352,12 @@ export default function Home() {
       }
 
       setExternalVideoUrl(playableUrl);
+      setManualHighlightOverrides({});
+      setHighlightReadyBanner(null);
       setCurrentVideoHash(
         extractSha256FromStreamUrl(card.url) ||
-          extractSha256FromStreamUrl(playableUrl) ||
-          ""
+        extractSha256FromStreamUrl(playableUrl) ||
+        ""
       );
 
       // 2. Tải transcript và segments riêng biệt cho video này
@@ -2213,6 +2428,7 @@ export default function Home() {
       setRedoStack([]);
       setCheckedTimelineIds([]);
       setCurrentVideoId(card.videoId);
+      setCurrentVideoVersion(undefined);
 
       setData({
         videoId: card.videoId,
@@ -2336,14 +2552,20 @@ export default function Home() {
         isDemo={isDemo}
         themeColor={themeBgColor}
         selectedExportCount={validCheckedTimelineIds.length}
+        isSidebarVisible={isSidebarVisible}
+        isLibraryVisible={isLibraryVisible}
+        onToggleSidebar={handleToggleSidebar}
+        onToggleLibrary={activeTab === "studio" && canViewLibrary ? handleToggleLibrary : undefined}
         onThemeColorChange={handleThemeColorChange}
         onRefreshFromBackend={handleRefreshFromBackend}
-        onExport={handleExportJson}
-        onSave={handleSaveProject}
-        onRender={handleOpenExport}
-        onOpenAddVideo={() => setIsAddVideoOpen(true)}
-        onAnalyzeAI={handleStartAnalyzeAI}
-        onReAnalyzeAI={handleReAnalyzeAI}
+        onExport={canExportJson ? handleExportJson : undefined}
+        hasTranscript={hasSubtitleTranscript}
+        onDownloadSubtitles={handleDownloadSubtitles}
+        onSave={canSaveProject ? handleSaveProject : undefined}
+        onRender={canExportVideo ? handleOpenExport : undefined}
+        onOpenAddVideo={canUploadVideo ? () => setIsAddVideoOpen(true) : undefined}
+        onAnalyzeAI={canAiAnalyze ? handleStartAnalyzeAI : undefined}
+        onReAnalyzeAI={canAiAnalyze ? handleReAnalyzeAI : undefined}
         onUserUpdate={(u) => setCurrentUser(u)}
       />
 
@@ -2352,29 +2574,76 @@ export default function Home() {
         {/* Left Icon Sidebar (giữ ngoài cùng bên trái) */}
         <StudioSidebar
           activeTab={activeTab}
+          isVisible={isSidebarVisible}
+          canViewStudio={canViewStudio}
+          canViewReviewTable={canViewReviewTable}
+          canViewLibrary={canViewLibrary}
+          canViewTranscript={canViewTranscript}
           onTabChange={setActiveTab}
           onOpenTranscriptDrawer={() => setIsTranscriptOpen(true)}
           onOpenVideoLibrary={() => setIsLibraryOpen(true)}
+          onToggleVisibility={handleToggleSidebar}
         />
 
         {/* Content View Switcher */}
-        {activeTab === "studio" ? (
+        {!canViewStudio && !canViewReviewTable ? (
+          <div className="flex-1 flex items-center justify-center p-6">
+            <div className="max-w-md w-full bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-white/10 rounded-2xl p-6 text-center shadow-sm space-y-2">
+              <h2 className="text-base font-bold text-slate-900 dark:text-white">
+                Chưa được cấp quyền hiển thị khu vực làm việc
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Vai trò hiện tại ({currentUser?.role || "USER"}) chưa được Admin bật quyền xem Studio dựng video hoặc Bảng duyệt phân đoạn.
+              </p>
+            </div>
+          </div>
+        ) : activeTab === "highlight" && canViewStudio ? (
+          <HighlightPlayerView
+            key={`hl_${data.video}`}
+            segments={data.segments}
+            transcript={transcript}
+            videoTitle={data.video}
+            externalVideoUrl={externalVideoUrl}
+            joinedVideos={joinedVideos}
+            totalDuration={totalDuration}
+            manualHighlights={manualHighlightOverrides}
+            autoPlaySignal={highlightAutoPlayNonce}
+            isAnalyzing={isAnalyzing}
+            analysisProgress={analysisProgress}
+            analysisStep={analysisStep}
+            onToggleHighlight={(segId, nextPinned) =>
+              setManualHighlightOverrides((prev) => ({ ...prev, [segId]: nextPinned }))
+            }
+            onResetManualHighlights={() => setManualHighlightOverrides({})}
+            onSwitchToStudio={() => setActiveTab("studio")}
+            onOpenSegmentInStudio={(seg) => {
+              setActiveSegmentId(seg.id);
+              handleSeek(seg.start);
+              setActiveTab("studio");
+            }}
+            onAnalyzeAI={canAiAnalyze ? handleStartAnalyzeAI : undefined}
+          />
+        ) : activeTab === "studio" && canViewStudio ? (
           /* Studio View: LEFT: Video Library Column, CENTER: Large Video Canvas, RIGHT: AI Assistant Chat Panel */
           <div className="flex-1 flex overflow-hidden min-h-0 bg-transparent">
             {/* LEFT: Video Library Column */}
-            <VideoLibraryColumn
-              currentVideoName={data.video}
-              videos={libraryCards}
-              currentSegments={data.segments}
-              activeSegmentId={activeSegmentId}
-              onSelectVideo={handleSelectLibraryCard}
-              onAppendVideo={handleAppendVideoToTimeline}
-              onSelectSegment={(seg) => {
-                setActiveSegmentId(seg.id);
-                handleSeek(seg.start);
-                setIsPlaying(true);
-              }}
-            />
+            {canViewLibrary && (
+              <VideoLibraryColumn
+                currentVideoName={data.video}
+                videos={libraryCards}
+                currentSegments={data.segments}
+                activeSegmentId={activeSegmentId}
+                isVisible={isLibraryVisible}
+                onSelectVideo={handleSelectLibraryCard}
+                onAppendVideo={handleAppendVideoToTimeline}
+                onToggleVisibility={handleToggleLibrary}
+                onSelectSegment={(seg) => {
+                  setActiveSegmentId(seg.id);
+                  handleSeek(seg.start);
+                  setIsPlaying(true);
+                }}
+              />
+            )}
 
             {/* CENTER: Big Video Viewport */}
             <VideoCanvasViewport
@@ -2383,6 +2652,8 @@ export default function Home() {
               currentTime={currentTime}
               totalDuration={totalDuration}
               videoTitle={data.video}
+              videoId={data.videoId}
+              transcript={transcript}
               externalVideoUrl={externalVideoUrl}
               joinedVideos={joinedVideos}
               isPlaying={isPlaying}
@@ -2396,8 +2667,8 @@ export default function Home() {
               onSeek={handleSeek}
               onTogglePlay={() => setIsPlaying(!isPlaying)}
               onDurationChange={handleDurationChange}
-              onOpenAddVideo={() => setIsAddVideoOpen(true)}
-              onAnalyzeAI={handleStartAnalyzeAI}
+              onOpenAddVideo={canUploadVideo ? () => setIsAddVideoOpen(true) : undefined}
+              onAnalyzeAI={canAiAnalyze ? handleStartAnalyzeAI : undefined}
               onSelectSegment={(id) => setActiveSegmentId(id)}
               onPlay={() => setIsPlaying(true)}
               onVolumeChange={setVolume}
@@ -2405,25 +2676,29 @@ export default function Home() {
             />
 
             {/* RIGHT: AI Assistant Chat Panel matching reference image */}
-            <AiAssistantChatPanel
-              segments={data.segments}
-              videoTitle={data.video}
-              lesson={data.lesson}
-              activeSegmentId={activeSegmentId}
-              currentTime={currentTime}
-              totalDuration={totalDuration}
-              joinedVideos={joinedVideos}
-              sentences={transcript?.sentences || []}
-              isAnalyzing={isAnalyzing}
-              rateLimitWaitSeconds={rateLimitWaitSeconds}
-              canUndo={undoStack.length > 0}
-              onAnalyzeAI={handleStartAnalyzeAI}
-              onReAnalyzeAI={handleReAnalyzeAI}
-              onApplySegments={handleApplyChatSegments}
-              onUndo={handleUndo}
-              onSeek={handleSeek}
-              onOpenSegmentDetail={handleOpenSegmentDetail}
-            />
+            {canViewAiChat && (
+              <AiAssistantChatPanel
+                segments={data.segments}
+                videoTitle={data.video}
+                lesson={data.lesson}
+                activeSegmentId={activeSegmentId}
+                currentTime={currentTime}
+                totalDuration={totalDuration}
+                joinedVideos={joinedVideos}
+                sentences={transcript?.sentences || []}
+                isAnalyzing={isAnalyzing}
+                rateLimitWaitSeconds={rateLimitWaitSeconds}
+                canUndo={undoStack.length > 0}
+                canUseChat={canAiChat}
+                canEditSegments={canEditSegments}
+                onAnalyzeAI={canAiAnalyze ? handleStartAnalyzeAI : undefined}
+                onReAnalyzeAI={canAiAnalyze ? handleReAnalyzeAI : undefined}
+                onApplySegments={handleApplyChatSegments}
+                onUndo={canEditSegments ? handleUndo : undefined}
+                onSeek={handleSeek}
+                onOpenSegmentDetail={canViewTranscript ? handleOpenSegmentDetail : undefined}
+              />
+            )}
           </div>
         ) : (
           /* Table View: Standard B9 Review Table for grading & detailed metrics */
@@ -2433,12 +2708,14 @@ export default function Home() {
                 <h2 className="text-xl font-bold text-slate-900">
                   Bảng Duyệt Chi Tiết Phân Đoạn (B9 Specification)
                 </h2>
-                <button
-                  onClick={() => setActiveTab("studio")}
-                  className="text-xs px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium transition"
-                >
-                  &larr; Trở về Studio Editor
-                </button>
+                {canViewStudio && (
+                  <button
+                    onClick={() => setActiveTab("studio")}
+                    className="text-xs px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium transition"
+                  >
+                    &larr; Trở về Studio Editor
+                  </button>
+                )}
               </div>
               <StatsCards
                 data={data}
@@ -2449,14 +2726,54 @@ export default function Home() {
               <ReviewTable
                 segments={data.segments}
                 activeSegmentId={activeSegmentId}
+                canEditSegments={canEditSegments}
                 onUpdateSegments={handleUpdateSegments}
                 onPreviewSegment={(start, id) => {
                   setCurrentTime(start);
                   setActiveSegmentId(id);
-                  setActiveTab("studio");
+                  if (canViewStudio) {
+                    setActiveTab("studio");
+                  }
                 }}
               />
             </div>
+          </div>
+        )}
+
+        {/* Post-AI Highlight Ready Banner */}
+        {canViewStudio && highlightReadyBanner && activeTab !== "highlight" && (
+          <div className="absolute top-4 left-1/2 -translate-x-1/2 z-50 px-3.5 py-2 rounded-2xl bg-slate-900/95 dark:bg-slate-950/95 text-white border border-indigo-400/50 shadow-2xl backdrop-blur-md flex items-center gap-3 text-xs animate-in fade-in duration-200">
+            <div className="w-7 h-7 rounded-xl bg-indigo-500/20 border border-indigo-400/40 flex items-center justify-center text-indigo-300 shrink-0">
+              <Sparkles className="w-3.5 h-3.5" />
+            </div>
+            <div className="min-w-0">
+              <span className="font-semibold">
+                AI đã chọn lọc {highlightReadyBanner.highlightCount} đoạn Highlight (
+                {formatTime(highlightReadyBanner.durationSec)}) từ{" "}
+                {highlightReadyBanner.segmentCount} phân đoạn
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setHighlightReadyBanner(null);
+                setIsPlaying(false);
+                setActiveTab("highlight");
+                setHighlightAutoPlayNonce((n) => n + 1);
+              }}
+              className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white font-semibold inline-flex items-center gap-1.5 transition cursor-pointer shrink-0"
+            >
+              <Play className="w-3.5 h-3.5 fill-current" />
+              <span>Phát Highlight ngay</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setHighlightReadyBanner(null)}
+              aria-label="Đóng thông báo Highlight"
+              className="p-1 text-slate-400 hover:text-white transition cursor-pointer"
+            >
+              ✕
+            </button>
           </div>
         )}
 
@@ -2487,67 +2804,76 @@ export default function Home() {
       </div>
 
       {/* Bottom Multi-Track Timeline & Transport Bar */}
-      <StudioTimeline
-        segments={data.segments}
-        currentTime={currentTime}
-        totalDuration={totalDuration}
-        activeSegmentId={activeSegmentId}
-        isPlaying={isPlaying}
-        transcript={transcript}
-        joinedVideos={joinedVideos}
-        volume={volume}
-        isMuted={isMuted}
-        canUndo={undoStack.length > 0}
-        canRedo={redoStack.length > 0}
-        checkedSegmentIds={validCheckedTimelineIds}
-        highlights={highlights}
-        onCheckedSegmentIdsChange={setCheckedTimelineIds}
-        onOpenHighlights={() => setIsHighlightPanelOpen(true)}
-        onUndo={handleUndo}
-        onRedo={handleRedo}
-        onTogglePlay={() => setIsPlaying(!isPlaying)}
-        onSeek={handleSeek}
-        onSelectSegment={(id) => setActiveSegmentId(id)}
-        onUpdateSegments={handleUpdateSegments}
-        onMergeSelectedClips={handleMergeSelectedClips}
-        onVolumeChange={setVolume}
-        onToggleMute={handleToggleMute}
-        onOpenSegmentDetail={handleOpenSegmentDetail}
-      />
+      {canViewTimeline && activeTab !== "highlight" && (
+        <StudioTimeline
+          segments={data.segments}
+          currentTime={currentTime}
+          totalDuration={totalDuration}
+          activeSegmentId={activeSegmentId}
+          isPlaying={isPlaying}
+          transcript={transcript}
+          joinedVideos={joinedVideos}
+          volume={volume}
+          isMuted={isMuted}
+          audioPeaks={audioPeaks}
+          canUndo={undoStack.length > 0}
+          canRedo={redoStack.length > 0}
+          canEditSegments={canEditSegments}
+          canExportVideo={canExportVideo}
+          checkedSegmentIds={validCheckedTimelineIds}
+          highlights={highlights}
+          onCheckedSegmentIdsChange={setCheckedTimelineIds}
+          onOpenHighlights={() => setIsHighlightPanelOpen(true)}
+          onUndo={handleUndo}
+          onRedo={handleRedo}
+          onTogglePlay={() => setIsPlaying(!isPlaying)}
+          onSeek={handleSeek}
+          onSelectSegment={(id) => setActiveSegmentId(id)}
+          onUpdateSegments={handleUpdateSegments}
+          onMergeSelectedClips={handleMergeSelectedClips}
+          onVolumeChange={setVolume}
+          onToggleMute={handleToggleMute}
+          onOpenSegmentDetail={canViewTranscript ? handleOpenSegmentDetail : undefined}
+        />
+      )}
 
       {/* Segment Detail Modal: Hiển thị chi tiết nội dung phân đoạn khi click video / segment */}
-      <SegmentDetailModal
-        isOpen={isDetailModalOpen}
-        segment={selectedDetailSegment}
-        segmentIndex={selectedDetailIndex}
-        videoTitle={data.video}
-        sentences={transcript?.sentences || []}
-        allSegments={data.segments}
-        currentTime={currentTime}
-        onClose={() => setIsDetailModalOpen(false)}
-        onSeek={handleSeek}
-        onPlay={() => setIsPlaying(true)}
-        onSelectSegment={(seg, idx) => {
-          setSelectedDetailSegment(seg);
-          setSelectedDetailIndex(idx);
-          setActiveSegmentId(seg.id);
-          handleSeek(seg.start);
-        }}
-      />
+      {canViewTranscript && (
+        <SegmentDetailModal
+          isOpen={isDetailModalOpen}
+          segment={selectedDetailSegment}
+          segmentIndex={selectedDetailIndex}
+          videoTitle={data.video}
+          sentences={transcript?.sentences || []}
+          allSegments={data.segments}
+          currentTime={currentTime}
+          onClose={() => setIsDetailModalOpen(false)}
+          onSeek={handleSeek}
+          onPlay={() => setIsPlaying(true)}
+          onSelectSegment={(seg, idx) => {
+            setSelectedDetailSegment(seg);
+            setSelectedDetailIndex(idx);
+            setActiveSegmentId(seg.id);
+            handleSeek(seg.start);
+          }}
+        />
+      )}
 
       {/* Transcript Drawer */}
-      <TranscriptDrawer
-        transcript={transcript}
-        isOpen={isTranscriptOpen}
-        onClose={() => setIsTranscriptOpen(false)}
-        onSeek={(seconds) => {
-          setCurrentTime(seconds);
-          const found = data.segments.find(
-            (s) => seconds >= s.start && seconds <= s.end
-          );
-          if (found) setActiveSegmentId(found.id);
-        }}
-      />
+      {canViewTranscript && (
+        <TranscriptDrawer
+          transcript={transcript}
+          isOpen={isTranscriptOpen}
+          onClose={() => setIsTranscriptOpen(false)}
+          onSeek={(seconds) => {
+            setCurrentTime(seconds);
+            const found = data.segments.find(
+              (s) => seconds >= s.start && seconds <= s.end
+            );
+            if (found) setActiveSegmentId(found.id);
+          }}
+        />
+      )}
 
       <HighlightPanel
         isOpen={isHighlightPanelOpen}
@@ -2564,22 +2890,26 @@ export default function Home() {
       />
 
       {/* Add External Video Modal (URL or File Upload) */}
-      <AddVideoModal
-        isOpen={isAddVideoOpen}
-        onClose={() => setIsAddVideoOpen(false)}
-        onAddVideo={handleAddVideo}
-        onAppendVideo={handleAppendVideoToTimeline}
-      />
+      {canUploadVideo && (
+        <AddVideoModal
+          isOpen={isAddVideoOpen}
+          onClose={() => setIsAddVideoOpen(false)}
+          onAddVideo={handleAddVideo}
+          onAppendVideo={handleAppendVideoToTimeline}
+        />
+      )}
 
       {/* Video Library Drawer (Kho Video Đã sửa, Chưa sửa, Mới thêm) */}
-      <VideoLibraryDrawer
-        isOpen={isLibraryOpen}
-        activeVideoName={data.video}
-        videos={videoLibrary}
-        onClose={() => setIsLibraryOpen(false)}
-        onSelectVideo={handleSelectLibraryVideo}
-        onAppendVideo={handleAppendVideoToTimeline}
-      />
+      {canViewLibrary && (
+        <VideoLibraryDrawer
+          isOpen={isLibraryOpen}
+          activeVideoName={data.video}
+          videos={videoLibrary}
+          onClose={() => setIsLibraryOpen(false)}
+          onSelectVideo={handleSelectLibraryVideo}
+          onAppendVideo={handleAppendVideoToTimeline}
+        />
+      )}
 
       {/* Modal Tiến Độ Cắt Video & Tải File Xuất Bản (Export & Analysis Progress Modal) */}
       <ExportProgressModal
@@ -2587,12 +2917,14 @@ export default function Home() {
         mode={progressModalMode}
         videoTitle={data.video}
         lessonTitle={data.lesson}
-        isRunning={progressModalMode === "render" ? isRendering : isAnalyzing}
-        progressPercent={progressPercent}
-        currentActionText={progressActionText}
-        steps={progressSteps}
-        error={progressError}
+        isRunning={progressModalMode === "render" ? isRendering : analysisProgressCtrl.isRunning}
+        progressPercent={progressModalMode === "render" ? progressPercent : analysisProgressCtrl.displayPercent}
+        currentActionText={progressModalMode === "render" ? progressActionText : analysisProgressCtrl.actionText}
+        steps={progressModalMode === "render" ? progressSteps : analysisProgressCtrl.steps}
+        error={progressModalMode === "render" ? progressError : analysisProgressCtrl.error}
         renderedClips={renderedClips}
+        warnings={renderWarnings}
+        hasTranscript={hasSubtitleTranscript}
         outputDirectory={renderedOutputDir}
         totalRendered={totalRenderedCount}
         segments={data.segments}
@@ -2612,6 +2944,7 @@ export default function Home() {
             setRenderedClips([]);
             setRenderedOutputDir("");
             setTotalRenderedCount(0);
+            setRenderWarnings([]);
           }
           setIsProgressModalOpen(false);
           setIsSelectingExportSegments(false);

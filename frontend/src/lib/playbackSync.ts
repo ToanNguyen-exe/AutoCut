@@ -178,3 +178,25 @@ export function parseByteRange(
 
   return { kind: "partial", start, end };
 }
+
+/**
+ * Xác định clip đang phát tại mốc `currentTime` trên timeline đa clip.
+ */
+export function findActiveJoinedClip<T extends { startOffset: number; endOffset: number }>(
+  joinedVideos: T[] | undefined,
+  currentTime: number
+): { activeClip: T | null; activeClipIndex: number } {
+  if (!joinedVideos || joinedVideos.length === 0) {
+    return { activeClip: null, activeClipIndex: 0 };
+  }
+  const idx = joinedVideos.findIndex(
+    (v) => currentTime >= v.startOffset && currentTime < v.endOffset
+  );
+  if (idx >= 0) {
+    return { activeClip: joinedVideos[idx], activeClipIndex: idx };
+  }
+  return {
+    activeClip: joinedVideos[joinedVideos.length - 1],
+    activeClipIndex: joinedVideos.length - 1,
+  };
+}

@@ -9,6 +9,7 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * F06 §6.2 — Cấu hình giới hạn, đọc từ {@code autocut.ratelimit.*}.
@@ -64,10 +65,10 @@ public class RateLimitProperties {
     private boolean trustForwardedFor = false;
 
     /** Cache kết quả phân tích chuỗi, để không parse lại mỗi request. */
-    private transient Map<String, List<Limit>> parsed;
+    private transient Map<String, List<Limit>> parsed = new ConcurrentHashMap<>();
 
     /** Cache riêng cho bảng guest — phải tách, không dùng lẫn cache của user. */
-    private transient Map<String, List<Limit>> parsedGuest;
+    private transient Map<String, List<Limit>> parsedGuest = new ConcurrentHashMap<>();
 
     /**
      * Nạp bảng giới hạn mặc định đúng FR-1 khi chạy thật, để
@@ -81,8 +82,10 @@ public class RateLimitProperties {
         if (guestLimits == null || guestLimits.isEmpty()) {
             guestLimits = new LinkedHashMap<>(specGuestDefaults());
         }
-        this.parsed = null;
-        this.parsedGuest = null;
+        // clear() thay vì gán null: cache là ConcurrentHashMap dùng chung giữa các
+        // thread, gán null sẽ làm request đang chạy song song NPE.
+        this.parsed.clear();
+        this.parsedGuest.clear();
     }
 
     /** Bảng FR-1 nguyên văn từ spec, dùng cho cả mặc định và test. */
@@ -129,9 +132,9 @@ public class RateLimitProperties {
         if (group == null) {
             return List.of();
         }
-        if (parsed == null) {
-            parsed = new LinkedHashMap<>();
-        }
+        // Filter chạy trên mọi request nên hàm này bị gọi đồng thời. Cache phải là
+        // ConcurrentHashMap: LinkedHashMap + khởi tạo lười khiến hai request cùng
+        // chèn key mới sẽ ném ConcurrentModificationException → 500 oan cho user.
         return parsed.computeIfAbsent(group, g -> {
             String raw = groups == null ? null : groups.get(g);
             return raw == null ? List.of() : parseLimits(g, raw);
@@ -149,9 +152,7 @@ public class RateLimitProperties {
         if (group == null) {
             return List.of();
         }
-        if (parsedGuest == null) {
-            parsedGuest = new LinkedHashMap<>();
-        }
+        // Cùng lý do với limitsFor: phải là ConcurrentHashMap.
         return parsedGuest.computeIfAbsent(group, g -> {
             List<Limit> userLimits = limitsFor(g);
             String raw = guestLimits == null ? null : guestLimits.get(g);
@@ -288,7 +289,7 @@ public class RateLimitProperties {
 
     public void setGroups(Map<String, String> groups) {
         this.groups = groups;
-        this.parsed = null;
+        this.parsed.clear();
     }
 
     public int getAdminMultiplier() {
@@ -309,7 +310,7 @@ public class RateLimitProperties {
 
     public void setGuestLimits(Map<String, String> guestLimits) {
         this.guestLimits = guestLimits;
-        this.parsedGuest = null;
+        this.parsedGuest.clear();
     }
 
     public void setExemptPaths(List<String> exemptPaths) {

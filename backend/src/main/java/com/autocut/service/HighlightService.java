@@ -53,7 +53,26 @@ public class HighlightService {
         this(videoHighlightRepository, videoRepository, transcriptRepository, configService, objectMapper, null, null);
     }
 
+    /**
+     * Constructor cho Spring.
+     *
+     * <p>Không nhận {@code ObjectMapper} từ container: dự án này không khai báo
+     * bean {@code ObjectMapper} nào, và các service khác cũng tự tạo
+     * ({@code CutPointService}, {@code BatchVideoCutService}). Đi xin Spring thì
+     * cả context sập với {@code NoSuchBeanDefinitionException}.
+     */
     @Autowired
+    public HighlightService(
+            VideoHighlightRepository videoHighlightRepository,
+            VideoRepository videoRepository,
+            TranscriptRepository transcriptRepository,
+            ConfigService configService,
+            VideoCutter videoCutter,
+            VideoConcat videoConcat) {
+        this(videoHighlightRepository, videoRepository, transcriptRepository,
+                configService, new ObjectMapper(), videoCutter, videoConcat);
+    }
+
     public HighlightService(
             VideoHighlightRepository videoHighlightRepository,
             VideoRepository videoRepository,

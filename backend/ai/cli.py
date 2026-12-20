@@ -32,6 +32,7 @@ try:
     from .post_processor import post_process_transcript, sanitize_transcript_stem
     from .prompt_builder import build_highlight_prompt
     from .models import Sentence, TranscriptOutput
+    from .progress_reporter import FileProgressReporter, report_progress
     from .whisper_service import format_duration
 except (ImportError, ValueError):
     from config_loader import atomic_write_text, resolve_work_dir, summarize_error
@@ -40,6 +41,7 @@ except (ImportError, ValueError):
     from post_processor import post_process_transcript, sanitize_transcript_stem
     from prompt_builder import build_highlight_prompt
     from models import Sentence, TranscriptOutput
+    from progress_reporter import FileProgressReporter, report_progress
     from whisper_service import format_duration
 
 
@@ -137,6 +139,32 @@ def _matches_media_candidate(path: Path, clean_vname: str, file_hash: Optional[s
 
 
 _VIDEO_HEADER_RE = re.compile(r'"video"\s*:\s*"((?:\\.|[^"\\])*)"')
+
+# Độ sâu tối đa khi dò tệp media trong uploads/input/output.
+# output/ chứa cấu trúc output/<bài giảng>/<phần>/<clip>.mp4 nên phải đệ quy,
+# nhưng vẫn giới hạn để không quét lan sang thư mục lạ hoặc quá tốn I/O.
+MEDIA_SEARCH_MAX_DEPTH = 3
+
+
+def _iter_media_files(base_dir: Path, max_depth: int = MEDIA_SEARCH_MAX_DEPTH):
+    """Sinh ra các tệp media trong ``base_dir`` tới ``max_depth`` cấp con.
+
+    Trước đây chỗ gọi chỉ dùng ``iterdir()`` nên chỉ thấy tệp ở cấp 1; clip đã
+    cắt nằm trong ``output/<bài giảng>/<phần>/`` không bao giờ được tìm thấy và
+    pipeline báo EMPTY_TRANSCRIPT dù tệp có thật.
+    """
+    if not base_dir.exists() or not base_dir.is_dir():
+        return
+    base_depth = len(base_dir.parts)
+    for root, dirs, files in os.walk(base_dir):
+        depth = len(Path(root).parts) - base_depth
+        if depth >= max_depth:
+            dirs[:] = []  # không đi sâu hơn nữa
+        dirs.sort()
+        for name in sorted(files):
+            candidate = Path(root) / name
+            if _is_media_file(candidate):
+                yield candidate
 
 
 def _peek_transcript_video_name(path: Path) -> Optional[str]:
@@ -365,6 +393,7 @@ def _find_matching_transcript_or_video(
 
     # 1. Kiểm tra xem đã có transcript THẬT SỰ (nếu không bật cờ --force bắt buộc bóc băng lại)
     if not force:
+        dedicated_fallback: Optional[TranscriptOutput] = None
         dedicated_file = get_dedicated_transcript_path(clean_vname)
         if dedicated_file.exists():
             try:
@@ -374,17 +403,13 @@ def _find_matching_transcript_or_video(
                     t_obj = TranscriptOutput.model_validate(data)
                     processed = post_process_transcript(t_obj)
                     processed.video = clean_vname
-                    return processed
-            except Exception:
-                pass
+                    if any(s.words for s in processed.sentences):
+                        return processed
+                    dedicated_fallback = processed
+            except Exception as err:
+                logger.warning("[CLI] Khong doc duoc transcript %s: %s", dedicated_file.name, err)
 
-        # 2. Transcript có sẵn trong cache: ưu tiên hash do backend truyền, nếu
-        #    không có thì dò theo tên video ghi bên trong tệp.
-        #
-        #    Vì sao cần nhánh theo tên: backend chỉ truyền --hash khi biết hash
-        #    (video tải lên). Với video phát từ R2, hash rỗng nên trước đây
-        #    pipeline bỏ qua cache và bóc băng lại từ đầu — một video 2 giờ phải
-        #    chạy Whisper lại toàn bộ, trên CPU là hàng giờ.
+        # 2. Transcript có sẵn trong cache (có thể lưu đủ words theo F23 FR-1b #4)
         cache_candidates = []
         if file_hash:
             cache_candidates.append(cache_dir / f"{file_hash}_transcript.json")
@@ -404,8 +429,11 @@ def _find_matching_transcript_or_video(
                     save_to_dedicated_transcripts_folder(processed, clean_vname)
                     logger.info(f"[CLI] Dung transcript co san trong cache: {candidate_cache.name}")
                     return processed
-            except Exception:
-                pass
+            except Exception as err:
+                logger.warning("[CLI] Khong doc duoc cache transcript %s: %s", candidate_cache.name, err)
+
+        if dedicated_fallback is not None:
+            return dedicated_fallback
 
     # 3. Ưu tiên kiểm tra file video vật lý trong uploads/ để chạy Groq Whisper / Whisper thật
     video_candidates = []
@@ -427,9 +455,8 @@ def _find_matching_transcript_or_video(
     for u_dir in search_media_dirs:
         if not u_dir.exists():
             continue
-        for entry in sorted(u_dir.iterdir()):
-            if not entry.is_file() or not _is_media_file(entry):
-                continue
+        # Đệ quy có giới hạn: clip đã cắt nằm ở output/<bài giảng>/<phần>/<clip>.mp4
+        for entry in _iter_media_files(u_dir):
             if _matches_media_candidate(entry, clean_vname, file_hash=file_hash):
                 video_candidates.append(entry)
     if clean_vname:
@@ -474,6 +501,7 @@ def _find_matching_transcript_or_video(
             try:
                 cache_dir.mkdir(parents=True, exist_ok=True)
                 logger.info(f"[CLI] Dang stream audio truc tiep tu URL bang ffmpeg: {url}")
+                report_progress("extract", 0.2, "Đang tách âm thanh từ nguồn media...")
                 calc_bitrate = "48k" if duration > 1200 else "32k"
                 if 0 < duration <= 1200:
                     calc_bitrate = f"{max(24, min(64, int((20 * 1024 * 8) / duration)))}k"
@@ -516,15 +544,18 @@ def _find_matching_transcript_or_video(
             from .whisper_service import compute_file_sha256
             # Bước 1 & 2: Tách âm thanh & dùng Groq để lấy văn bản từ âm thanh (whisper-large-v3)
             print(f"[1/4] Đang tách âm thanh & gọi Groq Whisper Cloud bóc băng từ: {vid_path.name}...")
+            report_progress("extract", 0.8, "Đang chuẩn bị âm thanh gửi Whisper STT...")
             res = None
             try:
                 from .groq_service import transcribe_with_groq
+                report_progress("whisper", 0.05, "Đang bóc băng lời thoại bằng Whisper STT...")
                 try:
                     res = transcribe_with_groq(str(vid_path), save_to_transcripts=False)
                 except TypeError:
                     res = transcribe_with_groq(str(vid_path))
             except Exception as groq_err:
                 logger.warning(f"[CLI] Groq fallback -> Whisper cuc bo ({summarize_error(groq_err)})")
+                report_progress("whisper", 0.08, "Đang bóc băng lời thoại bằng Whisper cục bộ...")
                 from .whisper_service import WhisperTranscriber, available_ram_mb
                 if transcriber is None:
                     transcriber = WhisperTranscriber(cache_dir=str(cache_dir))
@@ -542,6 +573,7 @@ def _find_matching_transcript_or_video(
 
             # Bước 3: Dùng Google Gemini LLM (dự phòng cuối Groq Qwen) sửa lại câu từ và xuất file transcript
             print("[2/4] Đang dùng AI LLM (Google Gemini chính, Groq Qwen dự phòng) sửa chính tả, chuẩn hóa thuật ngữ & tách câu đơn...")
+            report_progress("refine", 0.0, "Đang sửa chính tả & tách câu đơn bằng AI LLM...")
             try:
                 from .transcript_refiner import TranscriptRefiner
                 try:
@@ -560,9 +592,12 @@ def _find_matching_transcript_or_video(
             c_file = cache_dir / f"{v_hash}_transcript.json"
             res.video = clean_vname
             try:
-                atomic_write_text(c_file, res.model_dump_json(indent=2, exclude_none=True))
-            except Exception:
-                pass
+                atomic_write_text(
+                    c_file,
+                    res.model_dump_json(indent=2, exclude_none=True, include_words=True),
+                )
+            except Exception as cache_err:
+                logger.warning("[CLI] Khong luu duoc cache transcript %s: %s", c_file.name, cache_err)
 
             # Xuất ra đúng 1 file transcript duy nhất cho video: transcripts/<clean_vname>_transcript.json
             save_to_dedicated_transcripts_folder(res, clean_vname)
@@ -574,9 +609,22 @@ def _find_matching_transcript_or_video(
             except OSError:
                 pass
 
-    # 4. Nếu không có file video vật lý và không force bóc băng lại, tìm trong transcripts/*.json hoặc mock-data
+    # 4. Tìm trong transcripts/*.json hoặc cache/*.json.
+    #
+    # `force` chỉ có nghĩa "bóc băng lại từ tệp gốc". Khi KHÔNG tìm thấy tệp gốc
+    # (video đã bị xoá sau khi cắt, hoặc clip nằm ngoài phạm vi dò) thì vẫn phải
+    # dùng transcript có sẵn — trước đây `force` chặn luôn nhánh này nên người
+    # dùng bấm "Phân tích lại" là chắc chắn nhận EMPTY_TRANSCRIPT dù transcript
+    # vẫn còn trong transcripts/.
     json_candidates = []
-    if not force:
+    transcript_fallback_after_force = bool(force and not unique_vids)
+    if not force or transcript_fallback_after_force:
+        if transcript_fallback_after_force:
+            logger.warning(
+                "[CLI] --force nhưng không tìm thấy tệp video gốc của '%s'; "
+                "dùng transcript có sẵn thay vì bóc băng lại.",
+                clean_vname,
+            )
         if TRANSCRIPTS_DIR.exists():
             json_candidates.extend(sorted(TRANSCRIPTS_DIR.glob("*_transcript.json")))
         if cache_dir.exists():
@@ -654,6 +702,94 @@ def _find_matching_transcript_or_video(
     return TranscriptOutput(video=clean_vname, duration=eff_dur, sentences=synth_sentences)
 
 
+def enforce_min_segment_duration(
+    segments_data: Optional[Dict[str, Any]],
+    min_seconds: float,
+    logger_=None,
+) -> Optional[Dict[str, Any]]:
+    """Gộp phân đoạn quá ngắn vào phân đoạn liền trước.
+
+    Vì sao cần: LLM có thể trả về phân đoạn chỉ gồm MỘT câu, khi đó ``start_id`` bằng
+    ``end_id`` và độ dài rơi xuống khoảng 1 giây. Gặp thật trên video 2 giờ: 9 phân đoạn
+    thì 3 phân đoạn liền nhau đúng 1,0 giây (S0709→S0709, S0710→S0710, S0711→S0711) —
+    clip rác, không xem được.
+
+    ``config.yaml`` đã có ``duration.min_duration: 30`` đúng cho mục đích này nhưng
+    nhánh Python chưa bao giờ đọc tới, nên phải chặn ngay tại đây: đây là nơi duy nhất
+    sinh ra tệp segments mà giao diện đọc.
+
+    Gộp vào phân đoạn TRƯỚC (giữ nguyên mốc bắt đầu của nó) vì phân đoạn ngắn thường là
+    phần tiếp nối của chủ đề vừa nói. Nếu phân đoạn đầu tiên quá ngắn thì gộp vào phân
+    đoạn sau, để không phải tạo phân đoạn mồ côi.
+    """
+    log = logger_ or logger
+    if not isinstance(segments_data, dict):
+        return segments_data
+    segs = segments_data.get("segments")
+    if not isinstance(segs, list) or len(segs) < 2:
+        return segments_data
+    if not (min_seconds and min_seconds > 0):
+        return segments_data
+
+    def duration(seg):
+        try:
+            return float(seg.get("end")) - float(seg.get("start"))
+        except (TypeError, ValueError):
+            return 0.0
+
+    merged: List[Dict[str, Any]] = []
+    dropped = 0
+    for seg in segs:
+        if not isinstance(seg, dict):
+            continue
+        cur = dict(seg)
+        if duration(cur) < min_seconds and merged:
+            prev = merged[-1]
+            prev["end"] = cur.get("end", prev.get("end"))
+            prev["end_id"] = cur.get("end_id", prev.get("end_id"))
+            prev_topic = str(prev.get("topic") or "").strip()
+            cur_topic = str(cur.get("topic") or "").strip()
+            if cur_topic and cur_topic not in prev_topic:
+                prev["topic"] = f"{prev_topic} & {cur_topic}" if prev_topic else cur_topic
+            log.info(
+                "[SEGMENT] Gộp phân đoạn ngắn %.1fs (< %.0fs) '%s' vào '%s'",
+                duration(cur), min_seconds, cur_topic[:50], prev_topic[:50],
+            )
+            dropped += 1
+            continue
+        merged.append(cur)
+
+    # Phân đoạn ĐẦU quá ngắn: gộp vào phân đoạn kế tiếp thay vì để mồ côi.
+    while len(merged) >= 2 and duration(merged[0]) < min_seconds:
+        first = merged.pop(0)
+        nxt = merged[0]
+        nxt["start"] = first.get("start", nxt.get("start"))
+        nxt["start_id"] = first.get("start_id", nxt.get("start_id"))
+        first_topic = str(first.get("topic") or "").strip()
+        nxt_topic = str(nxt.get("topic") or "").strip()
+        if first_topic and first_topic not in nxt_topic:
+            nxt["topic"] = f"{first_topic} & {nxt_topic}" if nxt_topic else first_topic
+        log.info(
+            "[SEGMENT] Gộp phân đoạn đầu ngắn %.1fs vào phân đoạn kế tiếp",
+            duration(first),
+        )
+        dropped += 1
+
+    # Giữ liền mạch tuyệt đối: không khe hở, không chồng lấn giữa các phân đoạn.
+    for i in range(1, len(merged)):
+        merged[i]["start"] = merged[i - 1].get("end")
+
+    if dropped:
+        log.info(
+            "[SEGMENT] Đã gộp %d phân đoạn ngắn: %d -> %d phân đoạn",
+            dropped, len(segs), len(merged),
+        )
+
+    out = dict(segments_data)
+    out["segments"] = merged
+    return out
+
+
 def save_segments_to_segments_folder(segments_data: Dict[str, Any], lesson_or_video: str) -> Path:
     """Lưu duy nhất 1 tệp segments json phân đoạn cho video vào thư mục segments/ của AutoCut."""
     from .post_processor import sanitize_transcript_stem
@@ -708,12 +844,37 @@ def run_backend_analysis(
     duration: float,
     output_path: str,
     force: bool = False,
-    url: Optional[str] = None
+    url: Optional[str] = None,
+    progress_file: Optional[str] = None,
 ):
     """Thực thi trọn vẹn pipeline AI cho API /api/video/analyze của Spring Boot."""
+    with FileProgressReporter(progress_file) as progress:
+        _run_backend_analysis_body(
+            video_name=video_name,
+            lesson=lesson,
+            file_hash=file_hash,
+            duration=duration,
+            output_path=output_path,
+            force=force,
+            url=url,
+            progress=progress,
+        )
+
+
+def _run_backend_analysis_body(
+    video_name: str,
+    lesson: str,
+    file_hash: Optional[str],
+    duration: float,
+    output_path: str,
+    force: bool,
+    url: Optional[str],
+    progress: FileProgressReporter,
+):
     pipeline_t0 = time.perf_counter()
     session_exhausted_models: Set[str] = set()
     session_unavailable_models: Set[str] = set()
+    progress.update("probe", 0.5, "Đang kiểm tra nguồn video & bộ nhớ đệm...")
     try:
         transcript = _find_matching_transcript_or_video(
             video_name=video_name,
@@ -760,12 +921,23 @@ def run_backend_analysis(
     # thành công mà màn hình không đổi gì, người dùng tưởng AI bị treo.
     if transcript is None or not getattr(transcript, "sentences", None):
         message = (
-            "Không nhận được lời thoại từ video "
-            f"'{video_name}'. Video có thể không có tiếng, hoặc tệp không nằm trong "
-            "input/, uploads/, output/."
+            f"Không nhận được lời thoại từ video '{video_name}'. "
+            "Đã dò tệp media (tối đa "
+            f"{MEDIA_SEARCH_MAX_DEPTH} cấp) trong: input/, uploads/, backend/uploads/, "
+            "output/, backend/output/ và không khớp tên; đồng thời không có transcript "
+            "nào trong transcripts/ khớp tên video này. "
+            "Kiểm tra: tệp có tiếng hay không, tên tệp có trùng tên video không, "
+            "và tệp có nằm trong một trong các thư mục trên không."
         )
+        progress.mark_error(message)
         print(f"[AI] ERROR EMPTY_TRANSCRIPT: {message}", file=sys.stderr, flush=True)
         sys.exit(2)
+
+    progress.update(
+        "segment",
+        0.05,
+        f"Đã có {len(transcript.sentences)} câu thoại, đang phân đoạn chủ đề AI...",
+    )
 
     from .transcript_refiner import TranscriptRefiner
     is_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
@@ -805,9 +977,12 @@ def run_backend_analysis(
             segments_data = TranscriptRefiner.segment_transcript(dummy_refiner, transcript, lesson_name=lesson or video_name, force_ai=False)
         else:
             logger.error(f"[CLI] Loi phan doan: {summarize_error(e)}")
+            progress.mark_error(f"Lỗi phân đoạn AI: {summarize_error(e)}")
             raise e
     seg_elapsed = time.perf_counter() - seg_t0
     total_elapsed = time.perf_counter() - pipeline_t0
+
+    progress.update("segment", 0.85, "Đang lưu kết quả phân đoạn & đồng bộ dữ liệu...", force_flush=True)
 
     metrics = refiner.get_metrics_summary() if refiner is not None and hasattr(refiner, "get_metrics_summary") else {}
     models_label = ",".join(metrics.get("models_used") or []) or getattr(refiner, "model_name", "none")
@@ -823,18 +998,32 @@ def run_backend_analysis(
         int(metrics.get("completion_tokens", 0)),
     )
 
+    # Chặn clip rác TRƯỚC khi lưu: LLM có thể trả phân đoạn chỉ 1 câu (~1 giây).
+    # Đây là nơi duy nhất sinh ra tệp segments mà giao diện đọc, nên phải sửa tại đây.
+    try:
+        from .config_loader import default_ai_config
+        dur_cfg = (getattr(default_ai_config, "raw_config", None) or {}).get("duration") or {}
+        _min_dur = float(dur_cfg.get("min_duration", 30) or 0)
+    except Exception:
+        _min_dur = 30.0
+    segments_data = enforce_min_segment_duration(segments_data, _min_dur)
+
     # Tự động xuất file json phân đoạn vào thư mục segments/ ngay khi phân tích AI
     save_segments_to_segments_folder(segments_data, lesson or video_name)
+
+    seg_count = len((segments_data or {}).get("segments") or []) if isinstance(segments_data, dict) else 0
+    sent_count = len(transcript.sentences)
 
     result_payload = {
         "status": "SUCCESS",
         "mode": "analyzed",
         "segmentsData": segments_data,
-        "transcript": transcript.model_dump(exclude_none=True),
+        "transcript": transcript.model_dump(exclude_none=True, include_words=True),
     }
 
     out_p = Path(output_path)
     atomic_write_text(out_p, json.dumps(result_payload, ensure_ascii=False, separators=(",", ":")))
+    progress.mark_done(f"Hoàn tất phân tích {seg_count} phân đoạn và {sent_count} câu thoại!")
     del result_payload
 
 
@@ -942,6 +1131,7 @@ def main():
     parser.add_argument("--hash", default="", help="Mã băm SHA-256 của video (nếu có)")
     parser.add_argument("--duration", type=float, default=180.0, help="Thời lượng video (giây)")
     parser.add_argument("--url", default="", help="Đường dẫn URL video/audio trực tiếp (nếu có)")
+    parser.add_argument("--progress-file", default="", help="Đường dẫn tệp JSON ghi tiến độ định kỳ mỗi 5 giây")
 
     # Cờ sinh AI Highlight Reel (F51)
     parser.add_argument("--highlight-backend", action="store_true", help="Sinh danh sách đoạn Highlight từ transcript")
@@ -973,7 +1163,8 @@ def main():
             duration=args.duration,
             output_path=args.output or str(PROJECT_ROOT / "cache" / "analyze_result.json"),
             force=args.force,
-            url=args.url if args.url else None
+            url=args.url if args.url else None,
+            progress_file=args.progress_file if args.progress_file else None,
         )
         return
 

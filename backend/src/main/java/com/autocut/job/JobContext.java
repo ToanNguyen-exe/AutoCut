@@ -15,6 +15,7 @@ public class JobContext {
 
     private final UUID jobId;
     private final Long videoId;
+    private final Long ownerId;
     private final String workerId;
     private final int attempt;
     private final JobType type;
@@ -36,8 +37,14 @@ public class JobContext {
 
     public JobContext(UUID jobId, Long videoId, String workerId, int attempt, JobType type,
                       String payload, ProgressSink sink) {
+        this(jobId, videoId, workerId, attempt, type, payload, sink, null);
+    }
+
+    public JobContext(UUID jobId, Long videoId, String workerId, int attempt, JobType type,
+                      String payload, ProgressSink sink, Long ownerId) {
         this.jobId = jobId;
         this.videoId = videoId;
+        this.ownerId = ownerId;
         this.workerId = workerId;
         this.attempt = attempt;
         this.type = type;
@@ -46,6 +53,9 @@ public class JobContext {
     }
 
     public UUID getJobId() { return jobId; }
+
+    /** Chủ sở hữu job để suy ra gói cước ({@code null} = khách chưa đăng nhập). */
+    public Long getOwnerId() { return ownerId; }
 
     /** Video mà job này thao tác; {@code null} với job không gắn video. */
     public Long getVideoId() { return videoId; }

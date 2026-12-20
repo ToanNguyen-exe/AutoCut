@@ -2,6 +2,7 @@
 
 import React, { useState, useRef, useEffect } from "react";
 import { User, SegmentsData } from "@/types";
+import { formatDisplayPercent } from "@/lib/analysisProgress";
 import { logoutUser } from "@/lib/auth";
 import { useRouter } from "next/navigation";
 import {
@@ -17,9 +18,16 @@ import {
   Sparkles,
   Loader2,
   Plus,
+  ShieldCheck,
+  PanelLeft,
+  FolderOpen,
+  Subtitles,
 } from "lucide-react";
+import type { SubtitleFormat } from "@/lib/subtitles";
 import { AccountModal } from "@/components/AccountModal";
 import { ThemeColorPicker } from "@/components/ThemeColorPicker";
+import { FontSizePicker } from "@/components/FontSizePicker";
+import { isAdminUser } from "@/lib/admin";
 
 interface StudioHeaderProps {
   user: User | null;
@@ -32,12 +40,18 @@ interface StudioHeaderProps {
   isDemo?: boolean;
   themeColor?: string;
   selectedExportCount?: number;
+  isSidebarVisible?: boolean;
+  isLibraryVisible?: boolean;
+  onToggleSidebar?: () => void;
+  onToggleLibrary?: () => void;
   onThemeColorChange?: (color: string, isDark: boolean) => void;
   onRefreshFromBackend?: () => void;
   onExport?: () => void;
+  hasTranscript?: boolean;
+  onDownloadSubtitles?: (format: SubtitleFormat) => void;
   onSave?: () => void;
-  onRender: () => void;
-  onOpenAddVideo: () => void;
+  onRender?: () => void;
+  onOpenAddVideo?: () => void;
   onAnalyzeAI?: () => void;
   onReAnalyzeAI?: () => void;
   onUserUpdate?: (user: User) => void;
@@ -52,9 +66,15 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
   isSaving = false,
   themeColor,
   selectedExportCount = 0,
+  isSidebarVisible = true,
+  isLibraryVisible = true,
+  onToggleSidebar,
+  onToggleLibrary,
   onThemeColorChange,
   onOpenAddVideo,
   onExport,
+  hasTranscript = false,
+  onDownloadSubtitles,
   onSave,
   onRender,
   onAnalyzeAI,
@@ -63,20 +83,35 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
 }) => {
   const router = useRouter();
   const [showDropdown, setShowDropdown] = useState(false);
+  const [showSubtitleMenu, setShowSubtitleMenu] = useState(false);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [accountModalTab, setAccountModalTab] = useState<"profile" | "password">("profile");
 
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const subtitleMenuRef = useRef<HTMLDivElement>(null);
 
-  // Close dropdown on outside click
+  // Close dropdowns on outside click or Escape key
   useEffect(() => {
     const handleClickOutside = (event: MouseEvent) => {
       if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
         setShowDropdown(false);
       }
+      if (subtitleMenuRef.current && !subtitleMenuRef.current.contains(event.target as Node)) {
+        setShowSubtitleMenu(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setShowDropdown(false);
+        setShowSubtitleMenu(false);
+      }
     };
     document.addEventListener("mousedown", handleClickOutside);
-    return () => document.removeEventListener("mousedown", handleClickOutside);
+    document.addEventListener("keydown", handleKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", handleClickOutside);
+      document.removeEventListener("keydown", handleKeyDown);
+    };
   }, []);
 
   const handleLogout = async () => {
@@ -94,9 +129,51 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
 
   return (
     <>
-      <header className="h-14 bg-white/75 dark:bg-black/60 backdrop-blur-md border-b border-slate-200/80 dark:border-white/10 flex items-center justify-between px-4 lg:px-6 select-none shrink-0 z-40 text-slate-800 dark:text-slate-100 shadow-[0_1px_2px_rgba(0,0,0,0.03)] relative transition-colors duration-200">
-        {/* Left: LOGO & Badge matching reference image */}
-        <div className="flex items-center gap-3">
+      <header className="min-h-14 py-1.5 bg-white/75 dark:bg-black/60 backdrop-blur-md border-b border-slate-200/80 dark:border-white/10 flex flex-wrap items-center justify-between gap-2 px-4 lg:px-6 select-none shrink-0 z-40 text-slate-800 dark:text-slate-100 shadow-[0_1px_2px_rgba(0,0,0,0.03)] relative transition-colors duration-200">
+        {/* Left: Sidebar Toggles, LOGO & Badge */}
+        <div className="flex items-center gap-2.5 sm:gap-3">
+          {(onToggleSidebar || onToggleLibrary) && (
+            <div className="flex items-center gap-1 pr-2 border-r border-slate-200/80 dark:border-white/10">
+              {onToggleSidebar && (
+                <button
+                  type="button"
+                  onClick={onToggleSidebar}
+                  aria-expanded={isSidebarVisible}
+                  aria-pressed={isSidebarVisible}
+                  title={isSidebarVisible ? "Ẩn thanh Sidebar trái" : "Hiện thanh Sidebar trái"}
+                  className={`p-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                    isSidebarVisible
+                      ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-700/60"
+                      : "bg-white/80 dark:bg-white/10 text-slate-600 dark:text-slate-300 border-slate-200/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/20"
+                  }`}
+                >
+                  <PanelLeft className="w-4 h-4" />
+                </button>
+              )}
+              {onToggleLibrary && (
+                <button
+                  type="button"
+                  onClick={onToggleLibrary}
+                  aria-expanded={isLibraryVisible}
+                  aria-pressed={isLibraryVisible}
+                  title={
+                    isLibraryVisible
+                      ? "Ẩn cột Thư viện video để mở rộng trình phát"
+                      : "Hiện cột Thư viện video"
+                  }
+                  className={`flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl border text-xs font-semibold transition cursor-pointer ${
+                    isLibraryVisible
+                      ? "bg-indigo-50/90 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border-indigo-200/80 dark:border-indigo-700/60"
+                      : "bg-white/80 dark:bg-white/10 text-slate-600 dark:text-slate-300 border-slate-200/80 dark:border-white/10 hover:bg-white dark:hover:bg-white/20"
+                  }`}
+                >
+                  <FolderOpen className="w-3.5 h-3.5 shrink-0" />
+                  <span className="hidden md:inline">Thư viện</span>
+                </button>
+              )}
+            </div>
+          )}
+
           <div className="flex items-center gap-2">
             <div className="w-8 h-8 rounded-xl bg-indigo-600 flex items-center justify-center text-white shadow-xs">
               <Scissors className="w-4 h-4" />
@@ -121,7 +198,7 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
         </div>
 
         {/* Right: Actions & User Account */}
-        <div className="flex items-center gap-2 sm:gap-2.5">
+        <div className="flex flex-wrap items-center justify-end gap-2 sm:gap-2.5">
           {/* Nút Phân Tích AI / Chạy Lại AI */}
           {(onAnalyzeAI || onReAnalyzeAI) && (
             <button
@@ -141,12 +218,18 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
               {isAnalyzing ? (
                 <div className="flex items-center gap-1.5">
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  <span>Đang phân tích AI: {Math.round(analysisProgress)}%</span>
+                  <span className="tabular-nums">
+                    Đang phân tích AI: {formatDisplayPercent(analysisProgress, analysisProgress >= 100)}%
+                  </span>
                   <div className="w-12 bg-indigo-200 rounded-full h-1.5 overflow-hidden ml-1">
                     <div
-                      className="bg-indigo-600 h-full rounded-full transition-all duration-300"
-                      style={{ width: `${Math.min(100, Math.max(5, analysisProgress))}%` }}
-                    />
+                      className="bg-indigo-600 w-full h-full rounded-full transition-transform duration-150 ease-linear will-change-transform relative overflow-hidden"
+                      style={{
+                        transform: `translateX(${Math.min(100, Math.max(3, analysisProgress)) - 100}%)`,
+                      }}
+                    >
+                      <div className="absolute inset-0 w-1/2 autocut-progress-shimmer pointer-events-none" />
+                    </div>
                   </div>
                 </div>
               ) : (
@@ -163,14 +246,16 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           )}
 
           {/* Nút Thêm Video trên Taskbar */}
-          <button
-            onClick={onOpenAddVideo}
-            title="Thêm video từ liên kết URL hoặc tệp máy tính"
-            className="flex items-center gap-1.5 text-xs font-bold px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition hover:scale-102 active:scale-98"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>Thêm Video</span>
-          </button>
+          {onOpenAddVideo && (
+            <button
+              onClick={onOpenAddVideo}
+              title="Thêm video từ liên kết URL hoặc tệp máy tính"
+              className="flex items-center gap-1.5 text-xs font-bold px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs transition hover:scale-102 active:scale-98"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Thêm Video</span>
+            </button>
+          )}
 
           {/* Nút Lưu Dự Án (Ctrl+S) */}
           {onSave && (
@@ -194,6 +279,60 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
             </button>
           )}
 
+          {/* Nút Tải Phụ Đề (.srt / .vtt) - F23 §6.5 */}
+          {onDownloadSubtitles && (
+            <div className="relative" ref={subtitleMenuRef}>
+              <button
+                type="button"
+                onClick={() => setShowSubtitleMenu((prev) => !prev)}
+                disabled={!hasTranscript}
+                aria-haspopup="menu"
+                aria-expanded={showSubtitleMenu}
+                title={
+                  hasTranscript
+                    ? "Tải tệp phụ đề .srt hoặc .vtt từ transcript hiện tại"
+                    : "Cần có transcript để xuất phụ đề"
+                }
+                className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-white dark:bg-white/10 hover:bg-slate-50 dark:hover:bg-white/20 text-slate-700 dark:text-slate-100 border border-slate-200 dark:border-white/10 shadow-2xs transition disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+              >
+                <Subtitles className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                <span>Phụ đề</span>
+                <ChevronDown className="w-3 h-3 text-slate-400 dark:text-slate-300" />
+              </button>
+              {showSubtitleMenu && hasTranscript && (
+                <div
+                  role="menu"
+                  className="absolute right-0 mt-1.5 w-48 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 shadow-xl py-1 z-50"
+                >
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowSubtitleMenu(false);
+                      onDownloadSubtitles("srt");
+                    }}
+                    className="w-full text-left px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-700 dark:hover:text-indigo-300 flex items-center justify-between cursor-pointer"
+                  >
+                    <span>Tải phụ đề (.srt)</span>
+                    <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">YouTube/VLC</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setShowSubtitleMenu(false);
+                      onDownloadSubtitles("vtt");
+                    }}
+                    className="w-full text-left px-3.5 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/60 hover:text-indigo-700 dark:hover:text-indigo-300 flex items-center justify-between cursor-pointer"
+                  >
+                    <span>Tải phụ đề (.vtt)</span>
+                    <span className="text-[10px] font-mono text-slate-400 dark:text-slate-500">WebVTT</span>
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* Nút Xuất JSON */}
           {onExport && (
             <button
@@ -207,33 +346,51 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
           )}
 
           {/* Export Button (Render video segments) */}
-          <button
-            onClick={onRender}
-            disabled={isRendering}
-            title={
-              selectedExportCount > 0
-                ? `Chỉ cắt và xuất ${selectedExportCount} đoạn đang tích trên timeline`
-                : "Chọn các đoạn cần cắt & xuất video"
-            }
-            className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
-          >
-            {isRendering ? (
-              <>
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                <span>Rendering...</span>
-              </>
-            ) : (
-              <span>
-                {selectedExportCount > 0 ? `Export (${selectedExportCount} đoạn)` : "Export"}
-              </span>
-            )}
-          </button>
+          {onRender && (
+            <button
+              onClick={onRender}
+              disabled={isRendering}
+              title={
+                selectedExportCount > 0
+                  ? `Chỉ cắt và xuất ${selectedExportCount} đoạn đang tích trên timeline`
+                  : "Chọn các đoạn cần cắt & xuất video"
+              }
+              className="bg-indigo-600 hover:bg-indigo-700 text-white font-semibold text-xs px-4 py-2 rounded-xl shadow-xs transition flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+            >
+              {isRendering ? (
+                <>
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                  <span>Rendering...</span>
+                </>
+              ) : (
+                <span>
+                  {selectedExportCount > 0 ? `Export (${selectedExportCount} đoạn)` : "Export"}
+                </span>
+              )}
+            </button>
+          )}
+
+          {/* Ô chỉnh cỡ chữ mặc định 14px ngay bên cạnh nút Export */}
+          <FontSizePicker />
 
           {/* Ô Thay Đổi Màu Nền Trang Web (Hơn 16 màu sáng & tối + Tự chọn) */}
           <ThemeColorPicker
             currentColor={themeColor}
             onColorChange={onThemeColorChange}
           />
+
+          {/* Nút Quản trị dành riêng cho ADMIN */}
+          {isAdminUser(user) && (
+            <button
+              type="button"
+              onClick={() => router.push("/admin")}
+              title="Mở trang Quản trị hệ thống (Người dùng, Role & API Key AI)"
+              className="flex items-center gap-1.5 text-xs font-semibold px-3 py-1.5 rounded-xl bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800 shadow-2xs transition cursor-pointer"
+            >
+              <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+              <span className="hidden md:inline">Quản trị</span>
+            </button>
+          )}
 
           {/* Chưa đăng nhập: vẫn dùng Studio được, đây chỉ là lời mời nâng hạn mức */}
           {!user && (
@@ -294,6 +451,19 @@ export const StudioHeader: React.FC<StudioHeaderProps> = ({
 
                   {/* Menu Options */}
                   <div className="space-y-0.5">
+                    {isAdminUser(user) && (
+                      <button
+                        onClick={() => {
+                          setShowDropdown(false);
+                          router.push("/admin");
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-indigo-700 dark:text-indigo-300 bg-indigo-50/70 dark:bg-indigo-950/40 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/50 transition font-semibold"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
+                        <span>Quản trị Admin</span>
+                      </button>
+                    )}
+
                     <button
                       onClick={() => openAccountModal("profile")}
                       className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-slate-700 dark:text-slate-200 hover:text-indigo-700 dark:hover:text-indigo-400 hover:bg-slate-100/80 dark:hover:bg-white/10 transition font-medium"

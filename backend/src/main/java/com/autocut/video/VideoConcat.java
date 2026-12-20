@@ -54,6 +54,10 @@ public class VideoConcat {
      * @return ConcatResult
      */
     public ConcatResult concat(List<File> clips, File output, boolean forceReencode) {
+        return concat(clips, output, forceReencode, false);
+    }
+
+    public ConcatResult concat(List<File> clips, File output, boolean forceReencode, boolean applyWatermark) {
         long startTime = System.currentTimeMillis();
         List<String> inputPaths = toStringPaths(clips);
         String outputPath = output != null ? output.getAbsolutePath() : "";
@@ -110,8 +114,8 @@ public class VideoConcat {
             parentDir.mkdirs();
         }
 
-        // 4. Nếu không yêu cầu ép re-encode, thử trước chế độ nhanh (-c copy)
-        if (!forceReencode) {
+        // 4. Nếu không yêu cầu ép re-encode (và không cần đóng dấu watermark), thử trước chế độ nhanh (-c copy)
+        if (!forceReencode && !applyWatermark) {
             ConcatResult fastResult = tryFastConcat(clips, output, inputPaths, outputPath, startTime);
             if (fastResult.success()) {
                 return fastResult;
@@ -131,7 +135,7 @@ public class VideoConcat {
         }
 
         // 5. Chế độ an toàn: Chuẩn hóa tỉ lệ (scale/pad 1080p), đồng bộ fps và audio qua filter_complex
-        return concatWithFilter(clips, output, inputPaths, outputPath, startTime);
+        return concatWithFilter(clips, output, inputPaths, outputPath, startTime, applyWatermark);
     }
 
     /**
@@ -199,72 +203,105 @@ public class VideoConcat {
      * đồng bộ fps=30 và resample âm thanh về 44.1kHz Stereo.
      */
     public ConcatResult concatWithFilter(List<File> clips, File output, List<String> inputPaths, String outputPath, long startTime) {
-        try {
-            List<String> command = buildCommandFilter(clips, output);
-            log.info("Bắt đầu ghép {} clip bằng Safe Concat Filter -> {}", clips.size(), output.getName());
+        return concatWithFilter(clips, output, inputPaths, outputPath, startTime, false);
+    }
 
-            ProcessBuilder pb = new ProcessBuilder(command);
-            Process process = pb.start();
+    public ConcatResult concatWithFilter(List<File> clips, File output, List<String> inputPaths, String outputPath,
+                                         long startTime, boolean applyWatermark) {
+        String preferredEncoder = EncoderSupport.resolve(videoProps);
+        List<String> encodersToTry = EncoderSupport.NVENC.equals(preferredEncoder)
+            ? List.of(EncoderSupport.NVENC, EncoderSupport.LIBX264)
+            : List.of(EncoderSupport.LIBX264);
 
-            CompletableFuture<String> stderrFuture = StreamUtil.readStreamAsync(process.getErrorStream());
-            StreamUtil.readStreamAsync(process.getInputStream());
+        ConcatResult lastFailure = null;
+        for (String encoder : encodersToTry) {
+            try {
+                List<String> command = buildCommandFilterWithEncoder(clips, output, applyWatermark, encoder);
+                log.info("Bắt đầu ghép {} clip bằng Safe Concat Filter (encoder={}) -> {}",
+                    clips.size(), encoder, output.getName());
 
-            int timeoutSec = videoProps.getCutTimeoutSeconds() > 0 ? videoProps.getCutTimeoutSeconds() : 600;
-            boolean finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
+                ProcessBuilder pb = new ProcessBuilder(command);
+                Process process = pb.start();
 
-            long executionTimeMs = System.currentTimeMillis() - startTime;
+                CompletableFuture<String> stderrFuture = StreamUtil.readStreamAsync(process.getErrorStream());
+                StreamUtil.readStreamAsync(process.getInputStream());
 
-            if (!finished) {
-                process.destroyForcibly();
-                log.error("Ghép video bằng filter bị timeout sau {} giây", timeoutSec);
+                int timeoutSec = videoProps.getCutTimeoutSeconds() > 0 ? videoProps.getCutTimeoutSeconds() : 600;
+                boolean finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
+
+                long executionTimeMs = System.currentTimeMillis() - startTime;
+
+                if (!finished) {
+                    process.destroyForcibly();
+                    log.error("Ghép video bằng filter bị timeout sau {} giây", timeoutSec);
+                    return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
+                        ErrorCode.TIMEOUT, ErrorCode.TIMEOUT.getDescription());
+                }
+
+                String stderr = stderrFuture.get(2, TimeUnit.SECONDS);
+                int exitCode = process.exitValue();
+
+                if (exitCode != 0 || !output.exists() || output.length() == 0) {
+                    String detail = (stderr != null && !stderr.isBlank()) ? stderr.trim() : "Exit code: " + exitCode;
+                    log.warn("FFmpeg concat filter thất bại (encoder={}, exit code: {}) - {}", encoder, exitCode, detail);
+                    lastFailure = ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
+                        ErrorCode.CUT_FAILED, "FFmpeg filter lỗi (code " + exitCode + "): " + detail);
+                    continue;
+                }
+
+                long outputSize = output.length();
+                log.info("Ghép video thành công bằng Concat Filter (encoder={}): {} ({} bytes, {} ms)",
+                    encoder, output.getName(), outputSize, executionTimeMs);
+                return ConcatResult.success(inputPaths, outputPath, executionTimeMs, outputSize);
+
+            } catch (IOException e) {
+                long executionTimeMs = System.currentTimeMillis() - startTime;
+                log.error("Không thể khởi chạy ffmpeg filter (encoder={}): {}", encoder, e.getMessage());
+                lastFailure = ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
+                    ErrorCode.PROCESS_EXECUTION_FAILED, "Không thể khởi chạy ffmpeg: " + e.getMessage());
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                long executionTimeMs = System.currentTimeMillis() - startTime;
                 return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
-                    ErrorCode.TIMEOUT, ErrorCode.TIMEOUT.getDescription());
+                    ErrorCode.UNKNOWN_ERROR, "Tiến trình bị gián đoạn: " + e.getMessage());
+            } catch (Exception e) {
+                long executionTimeMs = System.currentTimeMillis() - startTime;
+                log.error("Lỗi không xác định khi ghép video (encoder={}): {}", encoder, e.getMessage());
+                lastFailure = ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
+                    ErrorCode.UNKNOWN_ERROR, "Lỗi không xác định: " + e.getMessage());
             }
-
-            String stderr = stderrFuture.get(2, TimeUnit.SECONDS);
-            int exitCode = process.exitValue();
-
-            if (exitCode != 0 || !output.exists() || output.length() == 0) {
-                String detail = (stderr != null && !stderr.isBlank()) ? stderr.trim() : "Exit code: " + exitCode;
-                log.error("FFmpeg concat filter thất bại (exit code: {}) - {}", exitCode, detail);
-                return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
-                    ErrorCode.CUT_FAILED, "FFmpeg filter lỗi (code " + exitCode + "): " + detail);
-            }
-
-            long outputSize = output.length();
-            log.info("Ghép video thành công bằng Concat Filter: {} ({} bytes, {} ms)", output.getName(), outputSize, executionTimeMs);
-            return ConcatResult.success(inputPaths, outputPath, executionTimeMs, outputSize);
-
-        } catch (IOException e) {
-            long executionTimeMs = System.currentTimeMillis() - startTime;
-            log.error("Không thể khởi chạy ffmpeg filter: {}", e.getMessage());
-            return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
-                ErrorCode.PROCESS_EXECUTION_FAILED, "Không thể khởi chạy ffmpeg: " + e.getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            long executionTimeMs = System.currentTimeMillis() - startTime;
-            return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
-                ErrorCode.UNKNOWN_ERROR, "Tiến trình bị gián đoạn: " + e.getMessage());
-        } catch (Exception e) {
-            long executionTimeMs = System.currentTimeMillis() - startTime;
-            log.error("Lỗi không xác định khi ghép video: {}", e.getMessage());
-            return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
-                ErrorCode.UNKNOWN_ERROR, "Lỗi không xác định: " + e.getMessage());
         }
+        return lastFailure != null ? lastFailure
+            : ConcatResult.failure(inputPaths, outputPath, System.currentTimeMillis() - startTime,
+                ErrorCode.UNKNOWN_ERROR, "Không thể ghép video");
     }
 
     /**
      * Xây dựng câu lệnh FFmpeg Concat Filter để chuẩn hóa và ghép các video khác thông số.
      */
     List<String> buildCommandFilter(List<File> clips, File output) {
+        return buildCommandFilter(clips, output, false);
+    }
+
+    List<String> buildCommandFilter(List<File> clips, File output, boolean applyWatermark) {
+        return buildCommandFilterWithEncoder(clips, output, applyWatermark, EncoderSupport.resolve(videoProps));
+    }
+
+    private List<String> buildCommandFilterWithEncoder(List<File> clips, File output,
+                                                       boolean applyWatermark, String encoder) {
         List<String> cmd = new ArrayList<>();
-        String encoder = EncoderSupport.resolve(videoProps);
         cmd.add(videoProps.getFfmpegPath());
         cmd.add("-y");
 
         for (File clip : clips) {
             cmd.add("-i");
             cmd.add(clip.getAbsolutePath());
+        }
+
+        VideoWatermark.OverlaySpec wmSpec = applyWatermark ? VideoWatermark.resolveSpec(1920, 1080) : null;
+        if (wmSpec != null) {
+            cmd.add("-i");
+            cmd.add(wmSpec.watermarkFile().toAbsolutePath().toString());
         }
 
         StringBuilder filter = new StringBuilder();
@@ -283,7 +320,14 @@ public class VideoConcat {
         for (int i = 0; i < n; i++) {
             filter.append(String.format("[v%d][a%d]", i, i));
         }
-        filter.append(String.format("concat=n=%d:v=1:a=1[v][a]", n));
+        if (wmSpec != null) {
+            filter.append(String.format(
+                "concat=n=%d:v=1:a=1[vcat][a];[%d:v]scale=-1:%d:flags=lanczos[wm];[vcat][wm]overlay=%d:%d:format=auto[v]",
+                n, n, wmSpec.wmHeight(), wmSpec.padding(), wmSpec.padding()
+            ));
+        } else {
+            filter.append(String.format("concat=n=%d:v=1:a=1[v][a]", n));
+        }
 
         cmd.add("-filter_complex");
         cmd.add(filter.toString());
