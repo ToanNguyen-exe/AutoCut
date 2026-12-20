@@ -258,6 +258,30 @@ public class HighlightService {
         videoHighlightRepository.delete(entity);
     }
 
+    /**
+     * Đường dẫn tệp Highlight Reel đã xuất của một video.
+     *
+     * <p>Dùng cho endpoint tải về. Không nhận đường dẫn từ client — tên tệp bị kẹp
+     * trong {@code output/highlights/<videoId>/} bằng {@link SafePaths}, nên không
+     * có đường nào thoát ra ngoài thư mục này.
+     */
+    public Path resolveExportFile(Long videoId, String fileName) {
+        if (videoId == null) {
+            throw new HighlightApiException(HttpStatus.BAD_REQUEST, "INVALID_VIDEO_ID", "Thiếu videoId.");
+        }
+        String clean = (fileName == null || fileName.isBlank()) ? "highlight_reel.mp4" : fileName.trim();
+        Path exportDir = resolveProjectRoot()
+                .resolve("output").resolve("highlights").resolve(String.valueOf(videoId));
+        Path target = SafePaths.resolveWithin(exportDir, clean);
+        if (!Files.isRegularFile(target)) {
+            throw new HighlightApiException(
+                    HttpStatus.NOT_FOUND,
+                    "HIGHLIGHT_EXPORT_NOT_FOUND",
+                    "Chưa có tệp Highlight Reel nào được xuất cho video này.");
+        }
+        return target;
+    }
+
     public Map<String, Object> exportHighlightReel(Long videoId, String outputFileName) {
         VideoEntity video = videoRepository.findById(videoId)
                 .orElseThrow(() -> new HighlightApiException(
@@ -339,7 +363,12 @@ public class HighlightService {
             result.put("clipCount", cutParts.size());
             result.put("totalDurationSec", Math.round(totalDurationSec * 100.0) / 100.0);
             result.put("fileName", finalOutput.getFileName().toString());
-            result.put("outputPath", finalOutput.toAbsolutePath().toString());
+            // Không trả đường dẫn tuyệt đối trên server ra ngoài (lộ cấu trúc thư mục).
+            // Client tải qua endpoint /export/download, tự đối chiếu quyền.
+            result.put("downloadUrl",
+                    "/api/v1/videos/" + videoId + "/highlights/export/download?fileName="
+                            + java.net.URLEncoder.encode(finalOutput.getFileName().toString(),
+                                    java.nio.charset.StandardCharsets.UTF_8));
             result.put("fileSizeBytes", sizeBytes);
             return result;
         } catch (HighlightApiException ex) {

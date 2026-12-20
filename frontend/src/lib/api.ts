@@ -1442,7 +1442,8 @@ export interface ExportHighlightReelResponse {
   clipCount: number;
   totalDurationSec: number;
   fileName: string;
-  outputPath?: string;
+  /** Đường dẫn tải về do backend trả (đã có sẵn các tham số). */
+  downloadUrl?: string;
   fileSizeBytes?: number;
 }
 
@@ -1559,4 +1560,39 @@ export function exportHighlightReel(
     },
     "Không thể xuất video Highlight Reel"
   );
+}
+
+/**
+ * Tải tệp Highlight Reel vừa xuất về máy người dùng.
+ *
+ * <p>Backend cần header Authorization nên không thể dùng thẻ <a href> trần —
+ * tải bằng fetch rồi tạo blob URL.
+ */
+export async function downloadHighlightReel(
+  videoId: number,
+  fileName?: string
+): Promise<boolean> {
+  const token = getAccessToken();
+  const params = new URLSearchParams();
+  if (fileName) params.set("fileName", fileName);
+  const query = params.toString();
+  const url = `${buildVideoHighlightsUrl(videoId)}/export/download${query ? `?${query}` : ""}`;
+
+  try {
+    const res = await fetch(url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) return false;
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      triggerBrowserDownload(objectUrl, fileName || "highlight_reel.mp4");
+    } finally {
+      // Thu hồi sau khi trình duyệt kịp bắt đầu tải.
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+    }
+    return true;
+  } catch {
+    return false;
+  }
 }

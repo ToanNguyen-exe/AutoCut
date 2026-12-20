@@ -25,6 +25,7 @@ import {
   updateHighlight,
   deleteHighlight,
   exportHighlightReel,
+  downloadHighlightReel,
   fetchVideoPeaks,
   API_BASE,
 } from "@/lib/api";
@@ -898,10 +899,22 @@ export default function Home() {
     try {
       const res = await exportHighlightReel(currentVideoId);
       if (res.source === "api" && res.data) {
-        showToast(
-          "success",
-          `Đã xuất Highlight Reel (${res.data.clipCount} đoạn, ${res.data.fileName}) thành công!`
+        // Tải tệp về máy. Trước đây chỉ báo thành công mà không có đường lấy tệp.
+        const downloaded = await downloadHighlightReel(
+          currentVideoId,
+          res.data.fileName
         );
+        if (downloaded) {
+          showToast(
+            "success",
+            `Đã xuất Highlight Reel (${res.data.clipCount} đoạn, ${res.data.fileName}) và tải về máy!`
+          );
+        } else {
+          showToast(
+            "error",
+            "Đã xuất xong nhưng không tải được tệp về. Thử lại hoặc kiểm tra kết nối."
+          );
+        }
       } else {
         showToast("error", res.error || "Không thể xuất video Highlight Reel.");
       }
