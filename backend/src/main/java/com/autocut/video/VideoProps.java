@@ -25,9 +25,9 @@ public class VideoProps {
      */
     private String encoder = "auto";
     /** Preset NVENC: p1 (nhanh nhất) → p7 (chất lượng nhất). */
-    private String nvencPreset = "p4";
+    private String nvencPreset = "p1";
     /** Chất lượng không đổi của NVENC (tương đương -crf của libx264, số nhỏ = nét hơn). */
-    private int nvencCq = 23;
+    private int nvencCq = 25;
 
     /**
      * Cho phép bước ghép clip tự động re-encode toàn bộ khi stream-copy thất bại.
