@@ -1116,6 +1116,19 @@ public class VideoController {
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> request) {
         requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_AI_ANALYZE);
+
+        // Chưa có khoá AI nào thì pipeline Python chắc chắn chết; trước đây người
+        // dùng nhận 502 AI_PIPELINE_FAILED kèm gợi ý "kiểm tra PYTHON_EXE/.venv" —
+        // sai bệnh. Kiểm ngay để trả 400 kèm việc cần làm.
+        if (!isAiAnalysisKeyConfigured()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "AI_KEY_NOT_CONFIGURED",
+                    "message", "Chưa cấu hình khoá API cho AI. Vào Quản trị → Key API AI để thêm khoá Gemini hoặc Groq, "
+                            + "hoặc đặt GEMINI_API_KEY / GROQ_API_KEY trong backend/.env rồi khởi động lại."
+            ));
+        }
+
         String videoName = (String) request.getOrDefault("videoName", "video.mp4");
 
         String lessonName = (String) request.getOrDefault("lesson", videoName);
@@ -2291,6 +2304,45 @@ public class VideoController {
         return val != null && "true".equalsIgnoreCase(String.valueOf(val).trim());
     }
 
+    /**
+     * Đọc chuỗi không rỗng đầu tiên trong các khoá cho trước.
+     *
+     * <p>Cùng một thứ (tên video) đang có nhiều tên trường tuỳ endpoint và tuỳ
+     * client: {@code /list} trả {@code fileName}, {@code /cut} nhận
+     * {@code video_name}, {@code /render} nhận {@code video}. Nhận hết các biến
+     * thể ở đây để client không phải nhớ từng endpoint dùng tên nào.
+     */
+    private static String readFirstNonBlank(Map<String, Object> payload, String... keys) {
+        for (String key : keys) {
+            Object raw = payload.get(key);
+            if (raw == null) {
+                continue;
+            }
+            String value = String.valueOf(raw).trim();
+            if (!value.isEmpty()) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Có khoá AI nào dùng được cho pipeline phân tích chưa?
+     *
+     * <p>Pipeline Python chỉ nhận {@code GEMINI_API_KEY} và {@code GROQ_API_KEY}
+     * (xem {@link AiKeyService#applyToPythonEnvironment}); thiếu cả hai thì mọi
+     * lần gọi chắc chắn hỏng, nên chặn sớm thay vì để Python chết rồi báo 502.
+     * Khi {@code aiKeyService} không được nối (unit test dựng controller trực
+     * tiếp) thì bỏ qua kiểm tra — không đủ dữ kiện để kết luận.
+     */
+    private boolean isAiAnalysisKeyConfigured() {
+        if (aiKeyService == null) {
+            return true;
+        }
+        return aiKeyService.resolveKey("gemini").isPresent()
+                || aiKeyService.resolveKey("groq").isPresent();
+    }
+
     private static Long parseOptionalVideoId(Object rawVidId) {
         if (rawVidId == null) {
             return null;
@@ -2397,8 +2449,22 @@ public class VideoController {
             Long verifiedVideoId,
             boolean watermark
     ) {
-        String lesson = (String) payload.getOrDefault("lesson", "Bai05_VongLap");
-        String videoName = (String) payload.getOrDefault("video", "vibe_short.mp4");
+        // Không còn default demo ("Bai05_VongLap" / "vibe_short.mp4"): client gửi
+        // thiếu tên video mà vẫn nhận lỗi nhắc tới một tệp nó chưa từng gửi là
+        // thông điệp vô nghĩa. Thiếu thì trả 400 nói rõ thiếu khoá nào.
+        String videoName = readFirstNonBlank(payload, "video", "videoName", "video_name", "fileName", "file_name");
+        if (videoName == null) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "MISSING_VIDEO_NAME",
+                    "message", "Thiếu tên video nguồn: gửi 'video' (hoặc 'videoName' / 'fileName') "
+                            + "khớp với tên video đã tải lên."
+            ));
+        }
+        String lesson = readFirstNonBlank(payload, "lesson", "lessonName", "lesson_name");
+        if (lesson == null) {
+            lesson = stripExtension(videoName);
+        }
         String defaultVideoHash = payload.get("videoHash") != null ? String.valueOf(payload.get("videoHash")).trim() : "";
         String defaultVideoUrl = payload.get("videoUrl") != null ? String.valueOf(payload.get("videoUrl")).trim() : "";
         boolean burnSubtitles = isTruthyFlag(payload.get("burnSubtitles"));
