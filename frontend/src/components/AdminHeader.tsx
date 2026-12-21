@@ -57,15 +57,36 @@ export const ADMIN_SECTION_ITEMS: Array<{
   },
 ];
 
+export interface AdminSectionCounts {
+  users: number;
+  roles: number;
+  features: number;
+  configuredProviders: number;
+  totalProviders: number;
+}
+
+/** Nhãn số cạnh mỗi mục điều hướng — dùng chung cho AdminHeader và AdminSidebar. */
+export function adminSectionBadge(section: AdminSection, counts: AdminSectionCounts): string {
+  if (section === "users") return String(counts.users);
+  if (section === "roles") return String(counts.roles);
+  if (section === "features") return String(counts.features);
+  return `${counts.configuredProviders}/${counts.totalProviders}`;
+}
+
+/** Icon của mỗi mục điều hướng — dùng chung cho AdminHeader và AdminSidebar. */
+export function adminSectionIcon(
+  section: AdminSection,
+  className = "w-3.5 h-3.5 shrink-0"
+): React.ReactNode {
+  if (section === "users") return <Users className={className} />;
+  if (section === "roles") return <Shield className={className} />;
+  if (section === "features") return <LayoutGrid className={className} />;
+  return <KeyRound className={className} />;
+}
+
 interface AdminHeaderProps {
   user: User;
   activeSection: AdminSection;
-  onSelectSection: (section: AdminSection) => void;
-  usersCount: number;
-  rolesCount: number;
-  featuresCount?: number;
-  configuredProvidersCount: number;
-  totalProvidersCount: number;
   isRefreshing: boolean;
   onRefresh: () => void;
   isSidebarOpen?: boolean;
@@ -78,12 +99,6 @@ interface AdminHeaderProps {
 export const AdminHeader: React.FC<AdminHeaderProps> = ({
   user,
   activeSection,
-  onSelectSection,
-  usersCount,
-  rolesCount,
-  featuresCount = 15,
-  configuredProvidersCount,
-  totalProvidersCount,
   isRefreshing,
   onRefresh,
   isSidebarOpen = false,
@@ -107,20 +122,6 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
     document.addEventListener("mousedown", handleClickOutside);
     return () => document.removeEventListener("mousedown", handleClickOutside);
   }, []);
-
-  const badgeForSection = (section: AdminSection): string => {
-    if (section === "users") return String(usersCount);
-    if (section === "roles") return String(rolesCount);
-    if (section === "features") return String(featuresCount);
-    return `${configuredProvidersCount}/${totalProvidersCount}`;
-  };
-
-  const iconForSection = (section: AdminSection) => {
-    if (section === "users") return <Users className="w-3.5 h-3.5 shrink-0" />;
-    if (section === "roles") return <Shield className="w-3.5 h-3.5 shrink-0" />;
-    if (section === "features") return <LayoutGrid className="w-3.5 h-3.5 shrink-0" />;
-    return <KeyRound className="w-3.5 h-3.5 shrink-0" />;
-  };
 
   const openAccountModal = (tab: "profile" | "password") => {
     setAccountModalTab(tab);
@@ -248,36 +249,6 @@ export const AdminHeader: React.FC<AdminHeaderProps> = ({
                       </div>
                       <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate">{user.email}</div>
                     </div>
-                  </div>
-
-                  {/* Quick Section Nav on small screens */}
-                  <div className="lg:hidden space-y-0.5 mb-1.5 pb-1.5 border-b border-slate-100 dark:border-white/10">
-                    {ADMIN_SECTION_ITEMS.map((item) => {
-                      const active = activeSection === item.id;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => {
-                            setShowDropdown(false);
-                            onSelectSection(item.id);
-                          }}
-                          className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg font-medium transition cursor-pointer ${
-                            active
-                              ? "bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 font-semibold"
-                              : "text-slate-700 dark:text-slate-200 hover:bg-slate-100/80 dark:hover:bg-white/10"
-                          }`}
-                        >
-                          <span className="flex items-center gap-2 truncate">
-                            {iconForSection(item.id)}
-                            <span className="truncate">{item.label}</span>
-                          </span>
-                          <span className="px-1.5 py-0.5 rounded-full text-[11px] font-mono tabular-nums bg-slate-100 dark:bg-white/10 text-slate-600 dark:text-slate-300">
-                            {badgeForSection(item.id)}
-                          </span>
-                        </button>
-                      );
-                    })}
                   </div>
 
                   <div className="space-y-0.5">

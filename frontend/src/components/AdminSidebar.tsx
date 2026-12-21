@@ -2,17 +2,15 @@
 
 import React from "react";
 import { AdminRoleItem } from "@/lib/admin";
-import { ADMIN_SECTION_ITEMS, AdminSection } from "@/components/AdminHeader";
-import { FontSizePicker } from "@/components/FontSizePicker";
 import {
-  ChevronRight,
-  KeyRound,
-  LayoutGrid,
-  Plus,
-  Shield,
-  Users,
-  X,
-} from "lucide-react";
+  ADMIN_SECTION_ITEMS,
+  AdminSection,
+  AdminSectionCounts,
+  adminSectionBadge,
+  adminSectionIcon,
+} from "@/components/AdminHeader";
+import { FontSizePicker } from "@/components/FontSizePicker";
+import { ChevronRight, Plus, X } from "lucide-react";
 
 interface AdminSidebarProps {
   activeSection: AdminSection;
@@ -45,19 +43,33 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
   isOpenMobile,
   onCloseMobile,
 }) => {
-  const badgeForSection = (section: AdminSection): string => {
-    if (section === "users") return String(usersCount);
-    if (section === "roles") return String(rolesCount);
-    if (section === "features") return String(featuresCount);
-    return `${configuredProvidersCount}/${totalProvidersCount}`;
+  const sectionCounts: AdminSectionCounts = {
+    users: usersCount,
+    roles: rolesCount,
+    features: featuresCount,
+    configuredProviders: configuredProvidersCount,
+    totalProviders: totalProvidersCount,
   };
 
-  const iconForSection = (section: AdminSection) => {
-    if (section === "users") return <Users className="w-4 h-4 shrink-0" />;
-    if (section === "roles") return <Shield className="w-4 h-4 shrink-0" />;
-    if (section === "features") return <LayoutGrid className="w-4 h-4 shrink-0" />;
-    return <KeyRound className="w-4 h-4 shrink-0" />;
-  };
+  const badgeForSection = (section: AdminSection): string =>
+    adminSectionBadge(section, sectionCounts);
+
+  const iconForSection = (section: AdminSection) => adminSectionIcon(section, "w-4 h-4 shrink-0");
+
+  // Drawer mobile: đóng bằng Escape và khoá cuộn nền, để bàn phím không bị kẹt sau lớp phủ.
+  React.useEffect(() => {
+    if (!isOpenMobile) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onCloseMobile();
+    };
+    document.addEventListener("keydown", onKeyDown);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+    return () => {
+      document.removeEventListener("keydown", onKeyDown);
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [isOpenMobile, onCloseMobile]);
 
   const renderSidebarBody = (isMobileDrawer: boolean) => (
     <div className="flex flex-col h-full p-4 space-y-5">
@@ -255,6 +267,8 @@ export const AdminSidebar: React.FC<AdminSidebarProps> = ({
             aria-hidden="true"
           />
           <aside
+            role="dialog"
+            aria-modal="true"
             aria-label="Thanh điều hướng quản trị di động"
             className="relative z-10 w-72 max-w-[85vw] h-full bg-white dark:bg-slate-900 border-r border-slate-200 dark:border-white/10 shadow-2xl overflow-y-auto"
           >

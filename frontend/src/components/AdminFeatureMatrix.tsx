@@ -1,16 +1,21 @@
 "use client";
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { User } from "@/types";
 import { AdminRoleItem } from "@/lib/admin";
 import {
   FEATURE_CATALOG,
+  PermissionCatalogItem,
+  PermissionDraftMap,
   RoleFeatureKey,
   RoleVisibilityKey,
   VISIBILITY_CATALOG,
-  arePermissionSetsEqual,
+  draftFromSnapshot,
+  findDirtyRoleCodes,
   hasFeaturePermission,
   hasVisibilityPermission,
+  isSelfLockoutCell,
+  syncPermissionDrafts,
   togglePermissionKey,
 } from "@/lib/permissions";
 import {
@@ -41,11 +46,6 @@ interface AdminFeatureMatrixProps {
   onSelectRoleDetail: (role: AdminRoleItem) => void;
 }
 
-type PermissionDraftMap = Record<
-  string,
-  { visibility: RoleVisibilityKey[]; features: RoleFeatureKey[] }
->;
-
 export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
   roles,
   currentUser,
@@ -57,34 +57,25 @@ export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
   const [searchQuery, setSearchQuery] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<"all" | "visibility" | "feature">("all");
   const [drafts, setDrafts] = useState<PermissionDraftMap>({});
+  // Bản `roles` mà nháp hiện tại dựa vào — cần để biết nháp có thực sự bẩn hay không.
+  const syncedRolesRef = useRef(roles);
 
+  // Chỉ đồng bộ lại những vai trò đang sạch: nháp còn sửa dở phải sống qua mọi
+  // lần `roles` đổi (lưu một vai trò khác, lưu hỏng giữa chừng, bấm Làm mới).
   useEffect(() => {
-    const next: PermissionDraftMap = {};
-    for (const role of roles) {
-      next[role.code] = {
-        visibility: [...role.visibility],
-        features: [...role.features],
-      };
-    }
-    setDrafts(next);
+    setDrafts((prev) => syncPermissionDrafts(roles, prev, syncedRolesRef.current));
+    syncedRolesRef.current = roles;
   }, [roles]);
 
   const isSystemAdminCaller = (currentUser.role || "").trim().toUpperCase() === "ADMIN";
   const totalCatalogCount = VISIBILITY_CATALOG.length + FEATURE_CATALOG.length;
 
-  const dirtyRoles = useMemo(() => {
-    return roles.filter((role) => {
-      if (role.code.toUpperCase() === "ADMIN") return false;
-      const draft = drafts[role.code];
-      if (!draft) return false;
-      return (
-        !arePermissionSetsEqual(draft.visibility, role.visibility) ||
-        !arePermissionSetsEqual(draft.features, role.features)
-      );
-    });
-  }, [roles, drafts]);
-
-  const dirtyCodeSet = useMemo(() => new Set(dirtyRoles.map((r) => r.code)), [dirtyRoles]);
+  const dirtyCodes = useMemo(() => findDirtyRoleCodes(roles, drafts), [roles, drafts]);
+  const dirtyCodeSet = useMemo(() => new Set(dirtyCodes), [dirtyCodes]);
+  const dirtyRoles = useMemo(
+    () => roles.filter((role) => dirtyCodeSet.has(role.code)),
+    [roles, dirtyCodeSet]
+  );
 
   const needle = searchQuery.trim().toLowerCase();
   const filteredVisibility = useMemo(() => {
@@ -115,6 +106,8 @@ export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
     key: RoleVisibilityKey | RoleFeatureKey
   ) => {
     if (roleCode.toUpperCase() === "ADMIN") return;
+    // Không cho tự gỡ quyền vào khu quản trị khỏi vai trò của chính mình.
+    if (isSelfLockoutCell(roleCode, currentUser.role, key)) return;
     setDrafts((prev) => {
       const current = prev[roleCode];
       if (!current) return prev;
@@ -140,20 +133,14 @@ export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
   const handleResetAll = () => {
     const resetMap: PermissionDraftMap = {};
     for (const role of roles) {
-      resetMap[role.code] = {
-        visibility: [...role.visibility],
-        features: [...role.features],
-      };
+      resetMap[role.code] = draftFromSnapshot(role);
     }
     setDrafts(resetMap);
   };
 
   const buildUpdatePayload = (targetRoles: AdminRoleItem[]): RoleMatrixUpdateItem[] =>
     targetRoles.map((role) => {
-      const draft = drafts[role.code] || {
-        visibility: [...role.visibility],
-        features: [...role.features],
-      };
+      const draft = drafts[role.code] ?? draftFromSnapshot(role);
       return {
         code: role.code,
         name: role.name,
@@ -162,6 +149,95 @@ export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
         features: [...draft.features],
       };
     });
+
+  /**
+   * Một nhóm quyền (hiển thị hoặc tính năng) — cùng một khối render cho cả hai,
+   * trước đây là hai khối gần như trùng nhau.
+   */
+  const renderGroup = <K extends RoleVisibilityKey | RoleFeatureKey>(
+    title: string,
+    icon: React.ReactNode,
+    items: readonly PermissionCatalogItem<K>[],
+    category: "visibility" | "feature",
+    tone: { head: string; check: string }
+  ) => {
+    if (items.length === 0) {
+      return null;
+    }
+    return (
+      <>
+        <tr className={tone.head}>
+          <td colSpan={roles.length + 1} className="py-2.5 px-4 sm:px-5 font-bold">
+            <div className="flex items-center gap-2">
+              {icon}
+              <span>
+                {title} ({items.length})
+              </span>
+            </div>
+          </td>
+        </tr>
+
+        {items.map((item) => {
+          const callerCanGrant =
+            category === "visibility"
+              ? isSystemAdminCaller ||
+                hasVisibilityPermission(currentUser, item.key as RoleVisibilityKey)
+              : isSystemAdminCaller || hasFeaturePermission(currentUser, item.key as RoleFeatureKey);
+          return (
+            <tr key={item.key} className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02] transition-colors">
+              <td className="sticky left-0 z-10 bg-white dark:bg-slate-900 py-3 px-4 sm:px-5 border-r border-slate-200/70 dark:border-white/10">
+                <div className="font-semibold text-slate-900 dark:text-white">{item.label}</div>
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  {item.description}
+                </div>
+              </td>
+
+              {roles.map((role) => {
+                const isLockedAdmin = role.code.toUpperCase() === "ADMIN";
+                const draft = drafts[role.code];
+                const wasGrantedInRole =
+                  category === "visibility"
+                    ? role.visibility.includes(item.key as RoleVisibilityKey)
+                    : role.features.includes(item.key as RoleFeatureKey);
+                const grantedInDraft =
+                  category === "visibility"
+                    ? Boolean(draft?.visibility.includes(item.key as RoleVisibilityKey))
+                    : Boolean(draft?.features.includes(item.key as RoleFeatureKey));
+                const checked = isLockedAdmin || grantedInDraft;
+                const selfLockout = isSelfLockoutCell(role.code, currentUser.role, item.key);
+                const disabled =
+                  isLockedAdmin || isSaving || selfLockout || (!callerCanGrant && !wasGrantedInRole);
+                return (
+                  <td
+                    key={`${role.code}-${item.key}`}
+                    className="py-3 px-3 text-center border-r last:border-r-0 border-slate-100 dark:border-white/5"
+                  >
+                    <input
+                      type="checkbox"
+                      aria-label={`${item.label} cho vai trò ${role.name}`}
+                      checked={checked}
+                      disabled={disabled}
+                      title={
+                        isLockedAdmin
+                          ? "ADMIN luôn giữ toàn quyền hệ thống"
+                          : selfLockout
+                          ? "Không thể tự gỡ quyền vào khu quản trị của vai trò bạn đang dùng"
+                          : !callerCanGrant
+                          ? "Bạn không thể cấp quyền mà tài khoản của bạn chưa có"
+                          : undefined
+                      }
+                      onChange={() => handleToggleCell(role.code, category, item.key)}
+                      className={`h-4 w-4 rounded border-slate-300 ${tone.check} cursor-pointer disabled:cursor-not-allowed disabled:opacity-60`}
+                    />
+                  </td>
+                );
+              })}
+            </tr>
+          );
+        })}
+      </>
+    );
+  };
 
   return (
     <section className="space-y-4">
@@ -333,143 +409,28 @@ export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
                 </tr>
               )}
 
-              {filteredVisibility.length > 0 && (
-                <>
-                  <tr className="bg-indigo-50/60 dark:bg-indigo-950/30">
-                    <td
-                      colSpan={roles.length + 1}
-                      className="py-2.5 px-4 sm:px-5 font-bold text-indigo-800 dark:text-indigo-200"
-                    >
-                      <div className="flex items-center gap-2">
-                        <LayoutGrid className="w-4 h-4 shrink-0" />
-                        <span>Nhóm 1: Quyền hiển thị giao diện ({filteredVisibility.length})</span>
-                      </div>
-                    </td>
-                  </tr>
-
-                  {filteredVisibility.map((item) => {
-                    const callerCanGrant =
-                      isSystemAdminCaller || hasVisibilityPermission(currentUser, item.key);
-                    return (
-                      <tr
-                        key={item.key}
-                        className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02] transition-colors"
-                      >
-                        <td className="sticky left-0 z-10 bg-white dark:bg-slate-900 py-3 px-4 sm:px-5 border-r border-slate-200/70 dark:border-white/10">
-                          <div className="font-semibold text-slate-900 dark:text-white">
-                            {item.label}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                            {item.description}
-                          </div>
-                        </td>
-
-                        {roles.map((role) => {
-                          const isLockedAdmin = role.code.toUpperCase() === "ADMIN";
-                          const checked = isLockedAdmin
-                            ? true
-                            : Boolean(drafts[role.code]?.visibility.includes(item.key));
-                          const wasGrantedInRole = role.visibility.includes(item.key);
-                          const disabled =
-                            isLockedAdmin || isSaving || (!callerCanGrant && !wasGrantedInRole);
-                          return (
-                            <td
-                              key={`${role.code}-${item.key}`}
-                              className="py-3 px-3 text-center border-r last:border-r-0 border-slate-100 dark:border-white/5"
-                            >
-                              <input
-                                type="checkbox"
-                                aria-label={`${item.label} cho vai trò ${role.name}`}
-                                checked={checked}
-                                disabled={disabled}
-                                title={
-                                  isLockedAdmin
-                                    ? "ADMIN luôn giữ toàn quyền hệ thống"
-                                    : !callerCanGrant
-                                    ? "Bạn không thể cấp quyền mà tài khoản của bạn chưa có"
-                                    : undefined
-                                }
-                                onChange={() =>
-                                  handleToggleCell(role.code, "visibility", item.key)
-                                }
-                                className="h-4 w-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
-                              />
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    );
-                  })}
-                </>
+              {renderGroup(
+                "Nhóm 1: Quyền hiển thị giao diện",
+                <LayoutGrid className="w-4 h-4 shrink-0" />,
+                filteredVisibility,
+                "visibility",
+                {
+                  head: "bg-indigo-50/60 dark:bg-indigo-950/30 text-indigo-800 dark:text-indigo-200",
+                  check: "text-indigo-600 focus:ring-indigo-500",
+                }
               )}
 
-              {filteredFeatures.length > 0 && (
-                <>
-                  <tr className="bg-emerald-50/60 dark:bg-emerald-950/30">
-                    <td
-                      colSpan={roles.length + 1}
-                      className="py-2.5 px-4 sm:px-5 font-bold text-emerald-800 dark:text-emerald-200"
-                    >
-                      <div className="flex items-center gap-2">
-                        <SlidersHorizontal className="w-4 h-4 shrink-0" />
-                        <span>Nhóm 2: Quyền sử dụng tính năng ({filteredFeatures.length})</span>
-                      </div>
-                    </td>
-                  </tr>
-
-                  {filteredFeatures.map((item) => {
-                    const callerCanGrant =
-                      isSystemAdminCaller || hasFeaturePermission(currentUser, item.key);
-                    return (
-                      <tr
-                        key={item.key}
-                        className="hover:bg-slate-50/70 dark:hover:bg-white/[0.02] transition-colors"
-                      >
-                        <td className="sticky left-0 z-10 bg-white dark:bg-slate-900 py-3 px-4 sm:px-5 border-r border-slate-200/70 dark:border-white/10">
-                          <div className="font-semibold text-slate-900 dark:text-white">
-                            {item.label}
-                          </div>
-                          <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                            {item.description}
-                          </div>
-                        </td>
-
-                        {roles.map((role) => {
-                          const isLockedAdmin = role.code.toUpperCase() === "ADMIN";
-                          const checked = isLockedAdmin
-                            ? true
-                            : Boolean(drafts[role.code]?.features.includes(item.key));
-                          const wasGrantedInRole = role.features.includes(item.key);
-                          const disabled =
-                            isLockedAdmin || isSaving || (!callerCanGrant && !wasGrantedInRole);
-                          return (
-                            <td
-                              key={`${role.code}-${item.key}`}
-                              className="py-3 px-3 text-center border-r last:border-r-0 border-slate-100 dark:border-white/5"
-                            >
-                              <input
-                                type="checkbox"
-                                aria-label={`${item.label} cho vai trò ${role.name}`}
-                                checked={checked}
-                                disabled={disabled}
-                                title={
-                                  isLockedAdmin
-                                    ? "ADMIN luôn giữ toàn quyền hệ thống"
-                                    : !callerCanGrant
-                                    ? "Bạn không thể cấp quyền mà tài khoản của bạn chưa có"
-                                    : undefined
-                                }
-                                onChange={() => handleToggleCell(role.code, "feature", item.key)}
-                                className="h-4 w-4 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 cursor-pointer disabled:cursor-not-allowed disabled:opacity-60"
-                              />
-                            </td>
-                          );
-                        })}
-                      </tr>
-                    );
-                  })}
-                </>
+              {renderGroup(
+                "Nhóm 2: Quyền sử dụng tính năng",
+                <SlidersHorizontal className="w-4 h-4 shrink-0" />,
+                filteredFeatures,
+                "feature",
+                {
+                  head: "bg-emerald-50/60 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-200",
+                  check: "text-emerald-600 focus:ring-emerald-500",
+                }
               )}
+
             </tbody>
           </table>
         </div>

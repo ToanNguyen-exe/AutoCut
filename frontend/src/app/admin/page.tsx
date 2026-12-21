@@ -30,9 +30,11 @@ import {
   FEATURE_CATALOG,
   RoleFeatureKey,
   RoleVisibilityKey,
+  SELF_LOCKOUT_KEYS,
   VISIBILITY_CATALOG,
   hasFeaturePermission,
   hasVisibilityPermission,
+  isSelfLockoutCell,
   normalizeRoleCode,
   togglePermissionKey,
 } from "@/lib/permissions";
@@ -369,18 +371,52 @@ export default function AdminDashboardPage() {
   const handleSaveRoleMatrix = async (updates: RoleMatrixUpdateItem[]): Promise<boolean> => {
     if (savingRole || updates.length === 0) return false;
     setNotice(null);
+
+    // Chặn tự khoá mình: gỡ quyền vào khu quản trị khỏi vai trò đang dùng là
+    // mất luôn đường vào trang này và không tự cấp lại được.
+    const ownRoleCode = (currentUser?.role || "").trim().toUpperCase();
+    const ownRole = roles.find((role) => role.code.trim().toUpperCase() === ownRoleCode);
+    const ownRoleUpdate = updates.find(
+      (item) => (item.code || "").trim().toUpperCase() === ownRoleCode
+    );
+    if (ownRole && ownRoleUpdate) {
+      const lostKey = SELF_LOCKOUT_KEYS.find((key) => {
+        const hadIt =
+          ownRole.visibility.includes(key as RoleVisibilityKey) ||
+          ownRole.features.includes(key as RoleFeatureKey);
+        const keepsIt =
+          ownRoleUpdate.visibility.includes(key as RoleVisibilityKey) ||
+          ownRoleUpdate.features.includes(key as RoleFeatureKey);
+        return hadIt && !keepsIt;
+      });
+      if (lostKey) {
+        setNotice({
+          type: "error",
+          message:
+            "Không thể tự gỡ quyền truy cập Trang Quản trị khỏi vai trò của chính mình. Nhờ quản trị viên khác thực hiện.",
+        });
+        return false;
+      }
+    }
+
     setSavingRole(true);
 
     const updatedRolesMap = new Map<string, AdminRoleItem>();
     const failedMessages: string[] = [];
 
-    for (const item of updates) {
-      const res = await updateAdminRole(item.code, {
-        name: item.name,
-        description: item.description,
-        visibility: item.visibility,
-        features: item.features,
-      });
+    const results = await Promise.all(
+      updates.map(async (item) => ({
+        item,
+        res: await updateAdminRole(item.code, {
+          name: item.name,
+          description: item.description,
+          visibility: item.visibility,
+          features: item.features,
+        }),
+      }))
+    );
+
+    for (const { item, res } of results) {
       if (res.ok && res.role) {
         updatedRolesMap.set(res.role.code, res.role);
       } else {
@@ -566,12 +602,6 @@ export default function AdminDashboardPage() {
       <AdminHeader
         user={currentUser}
         activeSection={activeSection}
-        onSelectSection={setActiveSection}
-        usersCount={users.length}
-        rolesCount={roles.length || ADMIN_ROLE_OPTIONS.length}
-        featuresCount={totalCatalogCount}
-        configuredProvidersCount={configuredProvidersCount}
-        totalProvidersCount={providers.length || 4}
         isRefreshing={loadingUsers || loadingKeys}
         onRefresh={loadAllAdminData}
         isSidebarOpen={mobileSidebarOpen}
@@ -1241,7 +1271,13 @@ export default function AdminDashboardPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => setRoleVisibilityDraft([])}
+                                  onClick={() =>
+                                    setRoleVisibilityDraft((prev) =>
+                                      prev.filter((key) =>
+                                        isSelfLockoutCell(selectedRoleCode, currentUser.role, key)
+                                      )
+                                    )
+                                  }
                                   className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:underline cursor-pointer"
                                 >
                                   Bỏ chọn hết
@@ -1260,7 +1296,9 @@ export default function AdminDashboardPage() {
                                 editingRole?.visibility.includes(item.key)
                               );
                               const disabled =
-                                isLockedAdmin || (!callerCanGrant && !wasGrantedInRole);
+                                isLockedAdmin ||
+                                isSelfLockoutCell(editingRole?.code ?? "", currentUser.role, item.key) ||
+                                (!callerCanGrant && !wasGrantedInRole);
 
                               return (
                                 <label
@@ -1331,7 +1369,13 @@ export default function AdminDashboardPage() {
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => setRoleFeaturesDraft([])}
+                                  onClick={() =>
+                                    setRoleFeaturesDraft((prev) =>
+                                      prev.filter((key) =>
+                                        isSelfLockoutCell(selectedRoleCode, currentUser.role, key)
+                                      )
+                                    )
+                                  }
                                   className="text-slate-500 hover:text-slate-800 dark:hover:text-slate-200 hover:underline cursor-pointer"
                                 >
                                   Bỏ chọn hết
@@ -1350,7 +1394,9 @@ export default function AdminDashboardPage() {
                                 editingRole?.features.includes(item.key)
                               );
                               const disabled =
-                                isLockedAdmin || (!callerCanGrant && !wasGrantedInRole);
+                                isLockedAdmin ||
+                                isSelfLockoutCell(editingRole?.code ?? "", currentUser.role, item.key) ||
+                                (!callerCanGrant && !wasGrantedInRole);
 
                               return (
                                 <label
@@ -1453,8 +1499,10 @@ export default function AdminDashboardPage() {
             </section>
           )}
 
-          {/* SECTION 3: Features & Visibility Matrix */}
-          {activeSection === "features" && (
+          {/* SECTION 3: Features & Visibility Matrix
+              Luôn mount (chỉ ẩn khi xem mục khác) để nháp chưa lưu không bị xoá
+              khi người dùng ghé qua mục khác rồi quay lại. */}
+          <div className={activeSection === "features" ? undefined : "hidden"}>
             <AdminFeatureMatrix
               roles={roles}
               currentUser={currentUser}
@@ -1463,7 +1511,7 @@ export default function AdminDashboardPage() {
               onOpenCreateRole={openCreateRoleForm}
               onSelectRoleDetail={handleSelectRoleFromSidebar}
             />
-          )}
+          </div>
 
           {/* SECTION 4: AI Providers API Key Configuration */}
           {activeSection === "ai-keys" && (

@@ -225,6 +225,94 @@ export function arePermissionSetsEqual(
   return Array.from(setA).every((item) => setB.has(item));
 }
 
+/* ------------------------------------------------------------------------- */
+/* Nháp quyền theo vai trò — dùng cho bảng "Quản lý Tính năng"                 */
+/* ------------------------------------------------------------------------- */
+
+export interface PermissionDraft {
+  visibility: RoleVisibilityKey[];
+  features: RoleFeatureKey[];
+}
+
+export type PermissionDraftMap = Record<string, PermissionDraft>;
+
+/** Phần dữ liệu vai trò mà phần so sánh nháp cần (khớp với AdminRoleItem). */
+export interface RolePermissionSnapshot {
+  code: string;
+  visibility: readonly string[];
+  features: readonly string[];
+}
+
+/** Hai quyền quyết định việc vào được khu quản trị. */
+export const SELF_LOCKOUT_KEYS: readonly string[] = ["view_admin", "manage_users_roles"];
+
+export function draftFromSnapshot(role: RolePermissionSnapshot): PermissionDraft {
+  return {
+    visibility: [...role.visibility] as RoleVisibilityKey[],
+    features: [...role.features] as RoleFeatureKey[],
+  };
+}
+
+export function isDraftDirty(role: RolePermissionSnapshot, draft?: PermissionDraft): boolean {
+  if (!draft) {
+    return false;
+  }
+  return (
+    !arePermissionSetsEqual(draft.visibility, role.visibility) ||
+    !arePermissionSetsEqual(draft.features, role.features)
+  );
+}
+
+/**
+ * Đồng bộ nháp với danh sách vai trò mới.
+ *
+ * <p>Chỉ vai trò đang SẠCH mới bị ghi đè bằng dữ liệu server. "Sạch" được xét
+ * theo bản server TRƯỚC ĐÓ mà nháp dựa vào — nếu xét theo bản mới thì vai trò do
+ * người khác sửa sẽ bị hiểu nhầm là đang sửa dở và bản mới không bao giờ hiện ra.
+ */
+export function syncPermissionDrafts(
+  roles: readonly RolePermissionSnapshot[],
+  previous: PermissionDraftMap,
+  previousRoles: readonly RolePermissionSnapshot[] = []
+): PermissionDraftMap {
+  const baseByCode = new Map(previousRoles.map((role) => [role.code, role]));
+  const next: PermissionDraftMap = {};
+  for (const role of roles) {
+    const draft = previous[role.code];
+    const base = baseByCode.get(role.code);
+    const dirty = draft ? isDraftDirty(base ?? role, draft) : false;
+    next[role.code] = dirty && draft ? draft : draftFromSnapshot(role);
+  }
+  return next;
+}
+
+/** Mã các vai trò đang có thay đổi chưa lưu (ADMIN luôn bị khóa nên bỏ qua). */
+export function findDirtyRoleCodes(
+  roles: readonly RolePermissionSnapshot[],
+  drafts: PermissionDraftMap
+): string[] {
+  return roles
+    .filter((role) => role.code.toUpperCase() !== "ADMIN")
+    .filter((role) => isDraftDirty(role, drafts[role.code]))
+    .map((role) => role.code);
+}
+
+export function isSameRole(a: string, b?: string | null): boolean {
+  return (a || "").trim().toUpperCase() === (b || "").trim().toUpperCase();
+}
+
+/**
+ * Ô quyền không được phép tự gỡ: đang sửa vai trò của chính mình và quyền đó là
+ * đường vào khu quản trị. Gỡ xong là mất luôn đường vào lại trang này.
+ */
+export function isSelfLockoutCell(
+  roleCode: string,
+  callerRole: string | null | undefined,
+  key: string
+): boolean {
+  return isSameRole(roleCode, callerRole) && SELF_LOCKOUT_KEYS.includes(key);
+}
+
 function resolveUserPermissions(
   user?: Pick<User, "role" | "permissions"> | null
 ): RolePermissions | null {
