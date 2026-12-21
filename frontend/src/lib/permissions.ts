@@ -285,11 +285,14 @@ export function canAccessAdminPanel(
   if ((user.role || "").trim().toUpperCase() === "ADMIN") {
     return true;
   }
+  // Phải khớp đúng điều kiện backend cấp quyền vào khu quản trị.
+  // Backend (JwtAuthFilter) chỉ gán ROLE_ADMIN_MANAGER khi người dùng có
+  // manage_users_roles, và /api/v1/admin/** đòi ROLE_ADMIN hoặc ROLE_ADMIN_MANAGER.
+  // Trước đây hàm này nhận thêm view_admin, nên role chỉ có view_admin vẫn vào
+  // được trang quản trị rồi mọi lệnh gọi API đều 403 — trang trống toàn lỗi.
+  // view_admin chỉ để hiện mục menu, không đủ để dùng khu quản trị.
   if (user.permissions) {
-    return (
-      user.permissions.visibility.includes("view_admin") ||
-      user.permissions.features.includes("manage_users_roles")
-    );
+    return user.permissions.features.includes("manage_users_roles");
   }
   return false;
 }

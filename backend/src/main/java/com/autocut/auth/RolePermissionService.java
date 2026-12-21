@@ -272,12 +272,24 @@ public class RolePermissionService {
         List<String> visibility = RolePermissionCatalog.validateVisibilityKeys(rawVisibility);
         List<String> features = RolePermissionCatalog.validateFeatureKeys(rawFeatures);
 
-        // Cùng luật chống leo thang như createRole: chỉ được cấp quyền mình đang có.
+        // Cùng luật chống leo thang như createRole, nhưng chỉ xét phần THÊM VÀO.
+        // Gỡ bớt quyền không làm tăng quyền của ai nên phải luôn cho phép — bản vá
+        // trước so cả tập kết quả nên người quản lý không gỡ được quyền của role
+        // khác, khiến màn hình "Quản lý tính năng" bấm Lưu là 403.
         if (caller != null && !"ADMIN".equalsIgnoreCase(caller.role())) {
             RolePermissionCatalog.RolePermissionsSet own = permissionsForRole(caller.role());
+            List<String> previousVisibility = readJsonList(entity.getVisibilityJson());
+            List<String> previousFeatures = readJsonList(entity.getFeaturesJson());
+
             List<String> excess = new java.util.ArrayList<>();
-            visibility.stream().filter(k -> !own.visibility().contains(k)).forEach(excess::add);
-            features.stream().filter(k -> !own.features().contains(k)).forEach(excess::add);
+            visibility.stream()
+                    .filter(k -> !previousVisibility.contains(k))
+                    .filter(k -> !own.visibility().contains(k))
+                    .forEach(excess::add);
+            features.stream()
+                    .filter(k -> !previousFeatures.contains(k))
+                    .filter(k -> !own.features().contains(k))
+                    .forEach(excess::add);
             if (!excess.isEmpty()) {
                 throw new AuthException(
                         HttpStatus.FORBIDDEN,

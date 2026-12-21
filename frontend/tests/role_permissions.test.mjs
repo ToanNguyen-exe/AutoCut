@@ -215,3 +215,35 @@ test("Giao diện /admin tích hợp màn tạo Role & tích chọn quyền hi�
   assert.ok(studioPageSrc.includes("hasVisibilityPermission"), "Studio page.tsx phải kiểm quyền hiển thị từng khối");
   assert.ok(studioPageSrc.includes("hasFeaturePermission"), "Studio page.tsx phải kiểm quyền sử dụng từng tính năng");
 });
+
+
+test("canAccessAdminPanel chỉ cho vào khi backend cũng cho gọi API quản trị", async () => {
+  const mod = await import("../src/lib/permissions.ts");
+  const { canAccessAdminPanel } = mod;
+
+  // ADMIN thật: luôn vào được.
+  assert.equal(canAccessAdminPanel({ role: "ADMIN" }), true);
+
+  // Có manage_users_roles -> backend cấp ROLE_ADMIN_MANAGER -> vào được.
+  assert.equal(
+    canAccessAdminPanel({
+      role: "QUAN_LY",
+      permissions: { visibility: ["view_studio"], features: ["manage_users_roles"] },
+    }),
+    true
+  );
+
+  // Chỉ có view_admin mà KHÔNG có manage_users_roles: backend trả 403 cho mọi
+  // /api/v1/admin/**, nên frontend cũng phải chặn — trước đây vẫn cho vào và
+  // người dùng thấy trang quản trị trống toàn lỗi.
+  assert.equal(
+    canAccessAdminPanel({
+      role: "KIEM_DUYET",
+      permissions: { visibility: ["view_studio", "view_admin"], features: ["export_json"] },
+    }),
+    false,
+    "view_admin một mình không đủ: backend không cấp ROLE_ADMIN_MANAGER"
+  );
+
+  assert.equal(canAccessAdminPanel(null), false);
+});
