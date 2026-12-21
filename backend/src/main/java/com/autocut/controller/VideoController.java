@@ -2198,20 +2198,9 @@ public class VideoController {
         }
 
         // 2. Nếu chưa có peaks.json, tìm video nguồn trong uploads để trích xuất và lưu vào peaks.json
-        Path videoPath = null;
-        if (rawVideo != null && !rawVideo.isBlank()) {
-            // F04: resolve thẳng không chặn được đường dẫn tuyệt đối — Path.resolve trả về
-            // chính path tuyệt đối, nên ?video=C:/Windows/win.ini đọc được ngoài uploads.
-            try {
-                Path candidate = SafePaths.resolveWithin(rootFor("uploads"), rawVideo);
-                if (Files.isRegularFile(candidate)) {
-                    videoPath = candidate;
-                }
-            } catch (PathOutsideRootException e) {
-                log.warn("Chặn getPeaks: video nằm ngoài thư mục uploads ('{}'), ip={}",
-                        abbreviate(rawVideo), currentRequestIp());
-            }
-        }
+        // Tên tệp trên đĩa có tiền tố sha256 ("<hash>_ten.mp4") còn /list trả về
+        // tên gốc, nên tra thẳng "uploads/<tên>" luôn trượt với video vừa tải lên.
+        Path videoPath = findUploadedVideo(rawVideo);
 
         if (videoPath != null && Files.exists(videoPath)) {
             WaveformResult result = waveformGenerator.extractPeaksWithCache(videoPath, 10, peaksFile, cacheService, safeLesson);
@@ -4058,6 +4047,56 @@ public class VideoController {
         return null;
     }
 
+    /**
+     * Tìm video người dùng đã tải lên theo tên hiển thị.
+     *
+     * <p>Tệp trong {@code uploads/} được đặt tên {@code <sha256>_<tên gốc>} (xem
+     * {@code uploadSample}), còn {@code /api/video/list} trả về {@code fileName}
+     * là tên gốc không kèm hash. Vì vậy tra thẳng {@code uploads/<tên>} luôn
+     * trượt với video vừa tải lên: {@code /peaks} trả 404 và render lặng lẽ rơi
+     * về video mẫu — đúng video nhưng sai nội dung.
+     *
+     * <p>Vẫn dùng {@link SafePaths#resolveWithin} nên tên chứa {@code ../} hoặc
+     * đường dẫn tuyệt đối không thoát được ra ngoài thư mục gốc.
+     */
+    Path findUploadedVideo(String videoName) {
+        if (videoName == null || videoName.isBlank()) {
+            return null;
+        }
+        String wanted = videoName.trim();
+        for (Path base : List.of(rootFor("input"), rootFor("uploads"), outputRoot())) {
+            try {
+                Path exact = SafePaths.resolveWithin(base, wanted);
+                if (Files.isRegularFile(exact)) {
+                    return exact;
+                }
+            } catch (PathOutsideRootException e) {
+                log.warn("Chặn tra video: tên nằm ngoài thư mục lưu trữ ('{}')", abbreviate(wanted));
+                return null;
+            }
+            if (!Files.isDirectory(base)) {
+                continue;
+            }
+            try (var entries = Files.list(base)) {
+                Optional<Path> match = entries
+                        .filter(Files::isRegularFile)
+                        .filter(p -> {
+                            String fname = p.getFileName().toString();
+                            return fname.equals(wanted)
+                                    || fname.endsWith("_" + wanted)
+                                    || fname.replaceFirst("^[0-9a-fA-F]{64}_", "").equals(wanted);
+                        })
+                        .findFirst();
+                if (match.isPresent()) {
+                    return match.get();
+                }
+            } catch (IOException e) {
+                log.warn("Không đọc được thư mục {}: {}", base, e.getMessage());
+            }
+        }
+        return null;
+    }
+
     private String resolveVideoSource(String videoName) {
         if (videoName != null && (videoName.startsWith("http://") || videoName.startsWith("https://"))) {
             return videoName;
@@ -4065,17 +4104,9 @@ public class VideoController {
 
         // 1. Ưu tiên tệp video cục bộ trên đĩa (input/, uploads/) trước để đọc siêu tốc từ SSD
         if (videoName != null && !videoName.isBlank()) {
-            // F04: danh sách cũ có Paths.get(videoName) nên client gửi đường dẫn
-            // tuyệt đối bất kỳ là ffmpeg đọc được tệp đó.
-            for (Path base : List.of(rootFor("input"), rootFor("uploads"), outputRoot())) {
-                try {
-                    Path p = SafePaths.resolveWithin(base, videoName);
-                    if (Files.isRegularFile(p)) {
-                        return p.toString();
-                    }
-                } catch (PathOutsideRootException ignored) {
-                    // Không nằm trong thư mục này thì thử thư mục kế tiếp.
-                }
+            Path found = findUploadedVideo(videoName);
+            if (found != null) {
+                return found.toString();
             }
         }
 
@@ -4097,6 +4128,8 @@ public class VideoController {
             }
         }
 
+        log.warn("Không tìm thấy video '{}' trên đĩa lẫn trong DB — rơi về video mẫu; "
+                + "nếu tên bị sai thì kết quả xuất sẽ là nội dung video mẫu.", abbreviate(String.valueOf(videoName)));
         return "https://pub-603b1f9629e046de80cf86f3f046ca84.r2.dev/autocut/sample_videos/vibe_short.mp4";
     }
 
