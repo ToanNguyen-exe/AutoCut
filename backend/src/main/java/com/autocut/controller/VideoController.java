@@ -169,6 +169,80 @@ public class VideoController {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ExecutorService exportExecutor = Executors.newFixedThreadPool(4);
     private final Map<String, Map<String, Object>> exportJobs = new ConcurrentHashMap<>();
+    /**
+     * Giữ job xuất đã kết thúc bao lâu trước khi xoá khỏi bộ nhớ.
+     *
+     * <p>Trước đây bảng này chỉ được thêm, không bao giờ xoá: mỗi lần xuất bất đồng bộ
+     * để lại một entry vĩnh viễn, kèm kết quả (có thể là danh sách clip lớn). Chạy lâu
+     * là rò rỉ bộ nhớ tuyến tính theo số lần xuất. Giờ dọn theo tuổi và theo trần số entry.
+     */
+    private static final long EXPORT_JOB_TTL_MS = 3600_000L;   // 1 giờ
+    private static final int EXPORT_JOB_MAX = 200;
+
+    /**
+     * Dọn các job xuất đã kết thúc.
+     *
+     * <p>Chỉ xoá job có {@code _finishedAt} (đã COMPLETED/ERROR). Job đang chạy
+     * (PROCESSING) không bao giờ bị xoá, kể cả khi vượt trần — nếu không, người dùng
+     * đang chờ sẽ mất dấu job của chính mình.
+     *
+     * @param nowMs   thời điểm hiện tại (truyền vào để test được)
+     * @param ttlMs   tuổi tối đa của job đã xong
+     * @param maxSize trần số entry giữ lại
+     * @return số entry đã xoá
+     */
+    static int pruneFinishedExportJobs(Map<String, Map<String, Object>> jobs,
+                                       long nowMs, long ttlMs, int maxSize) {
+        if (jobs == null || jobs.isEmpty()) {
+            return 0;
+        }
+        int removed = 0;
+
+        // 1. Xoá theo tuổi. Dùng iterator để không phụ thuộc loại Map: ConcurrentHashMap
+        //    chịu được remove khi duyệt, HashMap thì không.
+        java.util.Iterator<Map.Entry<String, Map<String, Object>>> it = jobs.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Map<String, Object>> e = it.next();
+            Object finishedAt = e.getValue() == null ? null : e.getValue().get("_finishedAt");
+            if (finishedAt instanceof Long ts && nowMs - ts > ttlMs) {
+                it.remove();
+                removed++;
+            }
+        }
+
+        // 2. Xoá theo trần: cũ nhất trước, chỉ đụng job đã xong.
+        //    Job không có mốc thời gian (dữ liệu từ bản cũ) coi như cũ nhất.
+        if (jobs.size() > maxSize) {
+            List<String> finishedIds = new ArrayList<>();
+            for (Map.Entry<String, Map<String, Object>> e : jobs.entrySet()) {
+                Map<String, Object> v = e.getValue();
+                String status = v == null ? "" : String.valueOf(v.get("status"));
+                if (!"PROCESSING".equals(status)) {
+                    finishedIds.add(e.getKey());
+                }
+            }
+            finishedIds.sort(java.util.Comparator.comparingLong(id -> {
+                Object ts = jobs.get(id) == null ? null : jobs.get(id).get("_finishedAt");
+                return ts instanceof Long l ? l : Long.MIN_VALUE;
+            }));
+            for (String id : finishedIds) {
+                if (jobs.size() <= maxSize) {
+                    break;
+                }
+                if (jobs.remove(id) != null) {
+                    removed++;
+                }
+            }
+        }
+        return removed;
+    }
+
+    /** Đóng pool xuất khi ứng dụng dừng — trước đây không ai đóng, thread sống tới khi JVM thoát. */
+    @jakarta.annotation.PreDestroy
+    void shutdownExportExecutor() {
+        exportExecutor.shutdownNow();
+    }
+
 
     /**
      * Chuyển {@link JsonNode} của Jackson 2 sang object Java thuần (Map/List/chuỗi/số).
@@ -3351,9 +3425,9 @@ public class VideoController {
                     "error", "Không tìm thấy tiến trình export: " + jobId
             ));
         }
-        // Bỏ khoá nội bộ trước khi trả ra ngoài.
+        // Bỏ mọi khoá nội bộ (bắt đầu bằng "_") trước khi trả ra ngoài.
         Map<String, Object> publicJob = new LinkedHashMap<>(job);
-        publicJob.remove("_ownerKey");
+        publicJob.keySet().removeIf(k -> k != null && k.startsWith("_"));
         return ResponseEntity.ok(publicJob);
     }
 
@@ -3366,6 +3440,8 @@ public class VideoController {
         // F02 AD-2: ghi chủ job ngay khi tạo. Không có khoá này thì /export-status
         // không phân biệt được ai được đọc, và mọi job export đều đọc chéo được.
         initial.put("_ownerKey", ownerKey);
+        // Dọn job cũ trước khi thêm job mới: giữ bộ nhớ có trần thay vì lớn dần mãi.
+        pruneFinishedExportJobs(exportJobs, System.currentTimeMillis(), EXPORT_JOB_TTL_MS, EXPORT_JOB_MAX);
         exportJobs.put(jobId, initial);
 
         exportExecutor.submit(() -> {
@@ -3386,6 +3462,7 @@ public class VideoController {
                     }
                     done.put("error", err);
                 }
+                done.put("_finishedAt", System.currentTimeMillis());
                 exportJobs.put(jobId, done);
             } catch (Exception e) {
                 log.error("Lỗi tiến trình export bất đồng bộ {}: {}", jobId, e.getMessage(), e);
@@ -3394,6 +3471,7 @@ public class VideoController {
                 failed.put("_ownerKey", ownerKey);
                 failed.put("status", "ERROR");
                 failed.put("error", e.getMessage() != null ? e.getMessage() : "Lỗi máy chủ khi export");
+                failed.put("_finishedAt", System.currentTimeMillis());
                 exportJobs.put(jobId, failed);
             }
         });
