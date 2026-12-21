@@ -297,6 +297,24 @@ public class RolePermissionService {
                         "Không thể cấp quyền mà bạn không có: " + String.join(", ", excess)
                 );
             }
+
+            // Không cho tự khoá mình: gỡ quyền vào khu quản trị khỏi chính vai trò
+            // đang dùng là mất luôn đường vào /admin, và không tự cấp lại được vì
+            // muốn cấp thì phải vào được khu quản trị trước.
+            if (caller.role() != null && code.equalsIgnoreCase(caller.role().trim())) {
+                boolean losesAdminView = previousVisibility.contains(RolePermissionCatalog.VIEW_ADMIN)
+                        && !visibility.contains(RolePermissionCatalog.VIEW_ADMIN);
+                boolean losesManage = previousFeatures.contains(RolePermissionCatalog.FEATURE_MANAGE_USERS_ROLES)
+                        && !features.contains(RolePermissionCatalog.FEATURE_MANAGE_USERS_ROLES);
+                if (losesAdminView || losesManage) {
+                    throw new AuthException(
+                            HttpStatus.BAD_REQUEST,
+                            "CANNOT_LOCK_SELF_OUT",
+                            "Không thể tự gỡ quyền truy cập Trang Quản trị khỏi vai trò của chính mình. "
+                                    + "Nhờ quản trị viên khác thực hiện."
+                    );
+                }
+            }
         }
 
         if ("ADMIN".equalsIgnoreCase(entity.getCode())) {
