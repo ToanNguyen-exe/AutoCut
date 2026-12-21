@@ -33,6 +33,91 @@ public class VideoConcat {
         this.videoProps = videoProps != null ? videoProps : new VideoProps();
     }
 
+    /** Trần tuyệt đối cho một tiến trình ffmpeg: 6 giờ, để tiến trình kẹt vẫn bị dừng. */
+    private static final long MAX_TIMEOUT_SECONDS = 6L * 3600L;
+
+    /**
+     * Ngưỡng chờ ffmpeg cho một lần xuất, tính theo độ dài nội dung.
+     *
+     * <p>Vì sao không dùng hằng số 300 giây như trước: đo thật trên máy này (RTX 3060
+     * Laptop, 1080p30) cho thấy 1 giờ nội dung mất 298 giây — sát ngưỡng — và 2 giờ
+     * cần khoảng 600 giây, nên mọi lần xuất dài đều bị giết giữa đường ở giây thứ 300
+     * và trả {@code TIMEOUT}. Ngưỡng phải co giãn theo độ dài mới xuất được video dài.
+     *
+     * <p>Hệ số chọn theo tốc độ đo được: NVENC nhanh gấp ~16 lần thời gian thực nên
+     * lấy 1/4 thời lượng là dư 4 lần; libx264 chỉ ~1 lần thời gian thực nên cần gấp đôi.
+     *
+     * @param contentSeconds tổng độ dài các clip (giây); ≤ 0 thì dùng ngưỡng cấu hình
+     * @param configured     ngưỡng trong cấu hình (giây)
+     * @param gpu            true nếu mã hoá bằng NVENC
+     */
+    static int resolveTimeoutSeconds(double contentSeconds, int configured, boolean gpu) {
+        int base = configured > 0 ? configured : 300;
+        if (!(contentSeconds > 0)) {
+            return base;
+        }
+        double factor = gpu ? 0.25 : 2.0;
+        long byLength = (long) Math.ceil(contentSeconds * factor) + 120L;
+        long capped = Math.min(byLength, MAX_TIMEOUT_SECONDS);
+        return (int) Math.max(base, capped);
+    }
+
+    /**
+     * Tổng độ dài các clip, tính bằng giây. Không đo được clip nào thì bỏ qua clip đó;
+     * đo được 0 clip thì trả 0 để nơi gọi dùng ngưỡng cấu hình.
+     */
+    private double probeContentSeconds(List<File> clips) {
+        double total = 0;
+        int probeTimeout = Math.max(5, videoProps.getTimeoutSeconds());
+        for (File clip : clips) {
+            Process process = null;
+            try {
+                ProcessBuilder pb = new ProcessBuilder(
+                        videoProps.getFfprobePath(), "-v", "error",
+                        "-show_entries", "format=duration",
+                        "-of", "default=nw=1:nk=1",
+                        clip.getAbsolutePath());
+                pb.redirectErrorStream(false);
+                process = pb.start();
+                String out = StreamUtil.readStreamAsync(process.getInputStream())
+                        .get(probeTimeout, TimeUnit.SECONDS);
+                if (!process.waitFor(probeTimeout, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                    continue;
+                }
+                String value = out == null ? "" : out.trim();
+                if (!value.isEmpty()) {
+                    total += Double.parseDouble(value);
+                }
+            } catch (Exception e) {
+                log.debug("Không đo được thời lượng clip {}: {}", clip.getName(), e.getMessage());
+                if (process != null && process.isAlive()) {
+                    process.destroyForcibly();
+                }
+            }
+        }
+        return total;
+    }
+
+    /**
+     * Xoá tệp đầu ra dở dang khi ffmpeg bị giết hoặc lỗi.
+     *
+     * <p>Không xoá thì mỗi lần xuất hỏng để lại một tệp nặng vài GB — đo được 2,2 GB
+     * cho một lần xuất 2 giờ bị timeout.
+     */
+    void deletePartialOutput(File output) {
+        if (output == null) {
+            return;
+        }
+        try {
+            if (output.exists() && output.isFile() && output.delete()) {
+                log.info("Đã xoá tệp đầu ra dở dang: {}", output.getName());
+            }
+        } catch (Exception e) {
+            log.warn("Không xoá được tệp đầu ra dở dang {}: {}", output.getName(), e.getMessage());
+        }
+    }
+
     /**
      * Ghép danh sách clip thành 1 file MP4 duy nhất.
      * Mặc định tự động thử chế độ stream-copy trước, nếu lỗi sẽ tự động fallback sang Safe Concat Filter.
@@ -115,8 +200,10 @@ public class VideoConcat {
         }
 
         // 4. Nếu không yêu cầu ép re-encode (và không cần đóng dấu watermark), thử trước chế độ nhanh (-c copy)
+        //    Đo tổng độ dài một lần, dùng cho ngưỡng chờ của cả hai nhánh.
+        double contentSeconds = probeContentSeconds(clips);
         if (!forceReencode && !applyWatermark) {
-            ConcatResult fastResult = tryFastConcat(clips, output, inputPaths, outputPath, startTime);
+            ConcatResult fastResult = tryFastConcat(clips, output, inputPaths, outputPath, startTime, contentSeconds);
             if (fastResult.success()) {
                 return fastResult;
             }
@@ -135,13 +222,14 @@ public class VideoConcat {
         }
 
         // 5. Chế độ an toàn: Chuẩn hóa tỉ lệ (scale/pad 1080p), đồng bộ fps và audio qua filter_complex
-        return concatWithFilter(clips, output, inputPaths, outputPath, startTime, applyWatermark);
+        return concatWithFilter(clips, output, inputPaths, outputPath, startTime, applyWatermark, contentSeconds);
     }
 
     /**
      * Thử ghép nhanh bằng FFmpeg Concat Demuxer (-c copy).
      */
-    private ConcatResult tryFastConcat(List<File> clips, File output, List<String> inputPaths, String outputPath, long startTime) {
+    private ConcatResult tryFastConcat(List<File> clips, File output, List<String> inputPaths, String outputPath,
+                                       long startTime, double contentSeconds) {
         Path tempFileList = null;
         try {
             tempFileList = Files.createTempFile("filelist_", ".txt");
@@ -157,13 +245,16 @@ public class VideoConcat {
             CompletableFuture<String> stderrFuture = StreamUtil.readStreamAsync(process.getErrorStream());
             StreamUtil.readStreamAsync(process.getInputStream());
 
-            int timeoutSec = videoProps.getCutTimeoutSeconds() > 0 ? videoProps.getCutTimeoutSeconds() : 300;
+            // Stream-copy chạy rất nhanh, nhưng vẫn tính theo độ dài: ổ đĩa chậm hoặc file
+            // nguồn lớn có thể vượt ngưỡng hằng số 300 giây.
+            int timeoutSec = resolveTimeoutSeconds(contentSeconds, videoProps.getCutTimeoutSeconds(), true);
             boolean finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
 
             long executionTimeMs = System.currentTimeMillis() - startTime;
             if (!finished) {
                 process.destroyForcibly();
                 log.error("Ghép video stream-copy bị timeout sau {} giây", timeoutSec);
+                deletePartialOutput(output);
                 return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                     ErrorCode.TIMEOUT, ErrorCode.TIMEOUT.getDescription());
             }
@@ -172,10 +263,8 @@ public class VideoConcat {
             int exitCode = process.exitValue();
 
             if (exitCode != 0 || !output.exists() || output.length() == 0) {
-                if (output.exists() && output.length() == 0) {
-                    output.delete();
-                }
                 String detail = (stderr != null && !stderr.isBlank()) ? stderr.trim() : "Exit code: " + exitCode;
+                deletePartialOutput(output);
                 return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                     ErrorCode.CUT_FAILED, "Stream-copy lỗi: " + detail);
             }
@@ -186,6 +275,7 @@ public class VideoConcat {
 
         } catch (Exception e) {
             long executionTimeMs = System.currentTimeMillis() - startTime;
+            deletePartialOutput(output);
             return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                 ErrorCode.PROCESS_EXECUTION_FAILED, "Lỗi khi chạy stream-copy: " + e.getMessage());
         } finally {
@@ -208,10 +298,20 @@ public class VideoConcat {
 
     public ConcatResult concatWithFilter(List<File> clips, File output, List<String> inputPaths, String outputPath,
                                          long startTime, boolean applyWatermark) {
+        return concatWithFilter(clips, output, inputPaths, outputPath, startTime, applyWatermark, 0);
+    }
+
+    /**
+     * @param contentSeconds tổng độ dài các clip để đặt ngưỡng chờ; ≤ 0 thì tự đo
+     */
+    public ConcatResult concatWithFilter(List<File> clips, File output, List<String> inputPaths, String outputPath,
+                                         long startTime, boolean applyWatermark, double contentSeconds) {
         String preferredEncoder = EncoderSupport.resolve(videoProps);
         List<String> encodersToTry = EncoderSupport.NVENC.equals(preferredEncoder)
             ? List.of(EncoderSupport.NVENC, EncoderSupport.LIBX264)
             : List.of(EncoderSupport.LIBX264);
+
+        double totalSeconds = contentSeconds > 0 ? contentSeconds : probeContentSeconds(clips);
 
         ConcatResult lastFailure = null;
         for (String encoder : encodersToTry) {
@@ -226,7 +326,10 @@ public class VideoConcat {
                 CompletableFuture<String> stderrFuture = StreamUtil.readStreamAsync(process.getErrorStream());
                 StreamUtil.readStreamAsync(process.getInputStream());
 
-                int timeoutSec = videoProps.getCutTimeoutSeconds() > 0 ? videoProps.getCutTimeoutSeconds() : 600;
+                // Ngưỡng theo độ dài và theo encoder: NVENC nhanh gấp ~16 lần thời gian
+                // thực, libx264 chỉ ~1 lần nên cần dư lớn hơn nhiều.
+                int timeoutSec = resolveTimeoutSeconds(
+                        totalSeconds, videoProps.getCutTimeoutSeconds(), EncoderSupport.NVENC.equals(encoder));
                 boolean finished = process.waitFor(timeoutSec, TimeUnit.SECONDS);
 
                 long executionTimeMs = System.currentTimeMillis() - startTime;
@@ -234,6 +337,7 @@ public class VideoConcat {
                 if (!finished) {
                     process.destroyForcibly();
                     log.error("Ghép video bằng filter bị timeout sau {} giây", timeoutSec);
+                    deletePartialOutput(output);
                     return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                         ErrorCode.TIMEOUT, ErrorCode.TIMEOUT.getDescription());
                 }
@@ -244,6 +348,7 @@ public class VideoConcat {
                 if (exitCode != 0 || !output.exists() || output.length() == 0) {
                     String detail = (stderr != null && !stderr.isBlank()) ? stderr.trim() : "Exit code: " + exitCode;
                     log.warn("FFmpeg concat filter thất bại (encoder={}, exit code: {}) - {}", encoder, exitCode, detail);
+                    deletePartialOutput(output);
                     lastFailure = ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                         ErrorCode.CUT_FAILED, "FFmpeg filter lỗi (code " + exitCode + "): " + detail);
                     continue;
@@ -257,16 +362,19 @@ public class VideoConcat {
             } catch (IOException e) {
                 long executionTimeMs = System.currentTimeMillis() - startTime;
                 log.error("Không thể khởi chạy ffmpeg filter (encoder={}): {}", encoder, e.getMessage());
+                deletePartialOutput(output);
                 lastFailure = ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                     ErrorCode.PROCESS_EXECUTION_FAILED, "Không thể khởi chạy ffmpeg: " + e.getMessage());
             } catch (InterruptedException e) {
                 Thread.currentThread().interrupt();
                 long executionTimeMs = System.currentTimeMillis() - startTime;
+                deletePartialOutput(output);
                 return ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                     ErrorCode.UNKNOWN_ERROR, "Tiến trình bị gián đoạn: " + e.getMessage());
             } catch (Exception e) {
                 long executionTimeMs = System.currentTimeMillis() - startTime;
                 log.error("Lỗi không xác định khi ghép video (encoder={}): {}", encoder, e.getMessage());
+                deletePartialOutput(output);
                 lastFailure = ConcatResult.failure(inputPaths, outputPath, executionTimeMs,
                     ErrorCode.UNKNOWN_ERROR, "Lỗi không xác định: " + e.getMessage());
             }
