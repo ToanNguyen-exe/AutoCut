@@ -654,6 +654,39 @@ export interface UploadVideoResponse {
 }
 
 /**
+ * Đọc câu lỗi người đọc hiểu từ phản hồi backend.
+ *
+ * Backend trả `{ status, error, message }`: `error` là mã máy đọc
+ * (AI_KEY_NOT_CONFIGURED, AI_PIPELINE_FAILED, ...), `message` mới là câu nói rõ
+ * việc cần làm. Trước đây chỗ gọi chỉ đọc `error` nên hộp thoại hiện đúng một
+ * dòng mã lỗi, còn phụ đề bên dưới bảo "kiểm tra kết nối hoặc file nguồn" —
+ * sai bệnh khi nguyên nhân là chưa cấu hình khoá AI.
+ */
+export async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await res.json()) as {
+      error?: string | { code?: string; message?: string };
+      message?: string;
+    };
+    if (typeof payload?.message === "string" && payload.message.trim()) {
+      return payload.message;
+    }
+    if (typeof payload?.error === "object" && payload?.error?.message) {
+      return payload.error.message;
+    }
+    if (typeof payload?.error === "string" && payload.error.trim()) {
+      return payload.error;
+    }
+  } catch {
+    const text = await res.text().catch(() => "");
+    if (text.trim()) {
+      return text;
+    }
+  }
+  return fallback;
+}
+
+/**
  * Tải file video lên Backend Spring Boot (POST /api/video/upload-sample)
  * Tự động tính SHA-256, đẩy lên Cloudflare R2 (hoặc lưu local fallback),
  * và lưu bản ghi vào Database.
@@ -671,16 +704,7 @@ export async function uploadVideoFile(
     });
 
     if (!res.ok) {
-      let errorMsg = `HTTP ${res.status}: ${res.statusText}`;
-      try {
-        const errJson = (await res.json()) as { error?: string };
-        if (errJson && typeof errJson.error === "string") {
-          errorMsg = errJson.error;
-        }
-      } catch {
-        const errText = await res.text().catch(() => "");
-        if (errText) errorMsg = errText;
-      }
+      const errorMsg = await readErrorMessage(res, `HTTP ${res.status}: ${res.statusText}`);
       throw new Error(errorMsg);
     }
 
@@ -783,16 +807,7 @@ export async function analyzeVideoBackend(payload: {
     });
 
     if (!res.ok) {
-      let errorMsg = `HTTP ${res.status}: ${res.statusText}`;
-      try {
-        const errJson = (await res.json()) as { error?: string };
-        if (errJson && typeof errJson.error === "string") {
-          errorMsg = errJson.error;
-        }
-      } catch {
-        const errText = await res.text().catch(() => "");
-        if (errText) errorMsg = errText;
-      }
+      const errorMsg = await readErrorMessage(res, `HTTP ${res.status}: ${res.statusText}`);
       return {
         error: errorMsg,
         source: "fallback",
