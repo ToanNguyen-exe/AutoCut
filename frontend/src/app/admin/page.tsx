@@ -1230,7 +1230,8 @@ export default function AdminDashboardPage() {
                                       ALL_VISIBILITY_KEYS.filter(
                                         (k) =>
                                           isSystemAdminCaller ||
-                                          hasVisibilityPermission(currentUser, k)
+                                          hasVisibilityPermission(currentUser, k) ||
+                                          Boolean(editingRole?.visibility.includes(k))
                                       )
                                     )
                                   }
@@ -1255,7 +1256,11 @@ export default function AdminDashboardPage() {
                               const callerCanGrant =
                                 isSystemAdminCaller ||
                                 hasVisibilityPermission(currentUser, item.key);
-                              const disabled = isLockedAdmin || !callerCanGrant;
+                              const wasGrantedInRole = Boolean(
+                                editingRole?.visibility.includes(item.key)
+                              );
+                              const disabled =
+                                isLockedAdmin || (!callerCanGrant && !wasGrantedInRole);
 
                               return (
                                 <label
@@ -1315,7 +1320,8 @@ export default function AdminDashboardPage() {
                                       ALL_FEATURE_KEYS.filter(
                                         (k) =>
                                           isSystemAdminCaller ||
-                                          hasFeaturePermission(currentUser, k)
+                                          hasFeaturePermission(currentUser, k) ||
+                                          Boolean(editingRole?.features.includes(k))
                                       )
                                     )
                                   }
@@ -1340,7 +1346,11 @@ export default function AdminDashboardPage() {
                               const callerCanGrant =
                                 isSystemAdminCaller ||
                                 hasFeaturePermission(currentUser, item.key);
-                              const disabled = isLockedAdmin || !callerCanGrant;
+                              const wasGrantedInRole = Boolean(
+                                editingRole?.features.includes(item.key)
+                              );
+                              const disabled =
+                                isLockedAdmin || (!callerCanGrant && !wasGrantedInRole);
 
                               return (
                                 <label

@@ -81,6 +81,7 @@ test("AdminFeatureMatrix renders Role x Visibility & Feature matrix with save/re
   assert.ok(src.includes("FEATURE_CATALOG"), "Matrix must include functional feature permissions");
   assert.ok(src.includes("onSaveRoles"), "Matrix must support saving modified role permissions");
   assert.ok(src.includes("ADMIN"), "Matrix must lock ADMIN role permissions");
+  assert.ok(src.includes("wasGrantedInRole"), "Matrix must allow removing existing permissions even if caller lacks them");
 });
 
 test("AdminDashboardPage removes redundant nested tabs and fills user view with role summary", () => {

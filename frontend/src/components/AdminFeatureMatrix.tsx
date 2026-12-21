@@ -369,7 +369,9 @@ export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
                           const checked = isLockedAdmin
                             ? true
                             : Boolean(drafts[role.code]?.visibility.includes(item.key));
-                          const disabled = isLockedAdmin || !callerCanGrant || isSaving;
+                          const wasGrantedInRole = role.visibility.includes(item.key);
+                          const disabled =
+                            isLockedAdmin || isSaving || (!callerCanGrant && !wasGrantedInRole);
                           return (
                             <td
                               key={`${role.code}-${item.key}`}
@@ -437,7 +439,9 @@ export const AdminFeatureMatrix: React.FC<AdminFeatureMatrixProps> = ({
                           const checked = isLockedAdmin
                             ? true
                             : Boolean(drafts[role.code]?.features.includes(item.key));
-                          const disabled = isLockedAdmin || !callerCanGrant || isSaving;
+                          const wasGrantedInRole = role.features.includes(item.key);
+                          const disabled =
+                            isLockedAdmin || isSaving || (!callerCanGrant && !wasGrantedInRole);
                           return (
                             <td
                               key={`${role.code}-${item.key}`}
