@@ -500,7 +500,7 @@ export const ExportProgressModal: React.FC<ExportProgressModalProps> = ({
                   ? mode === "analyze"
                     ? "Toàn bộ câu thoại và phân đoạn chủ đề đã được đồng bộ lên Timeline."
                     : "Tất cả các mốc thời gian đã được áp dụng padding_start (0.3s) và padding_end (0.5s)."
-                  : "Vui lòng kiểm tra lại kết nối hoặc file video nguồn."}
+                  : "Không xử lý được — chi tiết lỗi ở khung bên dưới."}
               </span>
               <span className="font-mono text-slate-400">
                 {mode === "render" ? "Accurate Cut (SV1)" : "Whisper AI STT"}
