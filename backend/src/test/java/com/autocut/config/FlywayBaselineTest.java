@@ -57,9 +57,9 @@ class FlywayBaselineTest {
 
         Assertions.assertTrue(result.success, "Migration phải thành công");
         // V1 + auth (F01) + provider_secrets (F07) + jobs (F09) + rbac (F02)
-        // + user_plans (F02b) + uploads (F11) + audit (F08) + custom_roles
-        Assertions.assertEquals(9, result.migrationsExecuted,
-                "DB rỗng phải chạy đủ 9 migration, không phải baseline");
+        // + user_plans (F02b) + uploads (F11) + audit (F08) + custom_roles + video_highlights (F51)
+        Assertions.assertEquals(10, result.migrationsExecuted,
+                "DB rỗng phải chạy đủ 10 migration, không phải baseline");
 
         List<String> tables = new ArrayList<>();
         try (Connection c = ds.getConnection(); Statement s = c.createStatement();
@@ -71,7 +71,7 @@ class FlywayBaselineTest {
 
         for (String expected : List.of("users", "videos", "transcripts", "sections", "topics", "video_parts",
                 "refresh_tokens", "auth_tickets", "provider_secrets", "jobs", "video_access", "plans",
-                "uploads", "audit_logs", "system_roles")) {
+                "uploads", "audit_logs", "system_roles", "video_highlights")) {
             Assertions.assertTrue(tables.contains(expected), "Thiếu bảng: " + expected + " — có: " + tables);
         }
     }
@@ -114,12 +114,12 @@ class FlywayBaselineTest {
 
         MigrateResult result = f.migrate();
 
-        // V1 được đánh dấu BASELINE (không chạy lại), chạy tiếp 8 migration còn lại
-        Assertions.assertEquals(8, result.migrationsExecuted,
-                "DB đã có bảng: phải baseline V1 (không chạy V1) và chạy 8 migration còn lại");
+        // V1 được đánh dấu BASELINE (không chạy lại), chạy tiếp 9 migration còn lại
+        Assertions.assertEquals(9, result.migrationsExecuted,
+                "DB đã có bảng: phải baseline V1 (không chạy V1) và chạy 9 migration còn lại");
 
         MigrationInfo[] applied = f.info().applied();
-        Assertions.assertEquals(9, applied.length, "Phải có 9 mục (V1 BASELINE + 8 migration) trong lịch sử");
+        Assertions.assertEquals(10, applied.length, "Phải có 10 mục (V1 BASELINE + 9 migration) trong lịch sử");
         Assertions.assertEquals("1", applied[0].getVersion().getVersion());
         Assertions.assertEquals("BASELINE", applied[0].getType().name());
         Assertions.assertEquals("202611251030", applied[1].getVersion().getVersion());
@@ -130,6 +130,7 @@ class FlywayBaselineTest {
         Assertions.assertEquals("202612041400", applied[6].getVersion().getVersion());
         Assertions.assertEquals("202612071200", applied[7].getVersion().getVersion());
         Assertions.assertEquals("202612111000", applied[8].getVersion().getVersion());
+        Assertions.assertEquals("202612141000", applied[9].getVersion().getVersion());
     }
 
     @Test

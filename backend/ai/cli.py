@@ -28,14 +28,18 @@ if hasattr(sys.stdout, "reconfigure"):
 try:
     from .config_loader import atomic_write_text, resolve_work_dir, summarize_error
     from .gemini_transcriber import GeminiTranscriber
+    from .highlight_selector import select_highlights
     from .post_processor import post_process_transcript, sanitize_transcript_stem
+    from .prompt_builder import build_highlight_prompt
     from .models import Sentence, TranscriptOutput
     from .progress_reporter import FileProgressReporter, report_progress
     from .whisper_service import format_duration
 except (ImportError, ValueError):
     from config_loader import atomic_write_text, resolve_work_dir, summarize_error
     from gemini_transcriber import GeminiTranscriber
+    from highlight_selector import select_highlights
     from post_processor import post_process_transcript, sanitize_transcript_stem
+    from prompt_builder import build_highlight_prompt
     from models import Sentence, TranscriptOutput
     from progress_reporter import FileProgressReporter, report_progress
     from whisper_service import format_duration
@@ -1023,6 +1027,88 @@ def _run_backend_analysis_body(
     del result_payload
 
 
+def _extract_json_array(raw_text: str) -> list:
+    cleaned = (raw_text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, list) else []
+    except Exception:
+        match = re.search(r"\[[\s\S]*\]", cleaned)
+        if not match:
+            return []
+        try:
+            parsed = json.loads(match.group(0))
+            return parsed if isinstance(parsed, list) else []
+        except Exception:
+            return []
+
+
+def run_backend_highlights(
+    transcript_path: str,
+    output_path: str,
+    peaks_path: Optional[str] = None,
+    max_clips: int = 5,
+    target_duration: float = 90.0,
+    refiner: Any = None,
+) -> Dict[str, Any]:
+    """Đọc transcript (và peaks nếu có), gọi LLM chọn ứng viên highlight và lọc qua select_highlights."""
+    t_path = Path(transcript_path)
+    if not t_path.exists():
+        payload = {"status": "EMPTY_TRANSCRIPT", "highlights": []}
+        atomic_write_text(Path(output_path), json.dumps(payload, ensure_ascii=False))
+        return payload
+
+    transcript_data = json.loads(t_path.read_text(encoding="utf-8"))
+    sentences = transcript_data.get("sentences") if isinstance(transcript_data, dict) else []
+    if not sentences:
+        payload = {"status": "EMPTY_TRANSCRIPT", "highlights": []}
+        atomic_write_text(Path(output_path), json.dumps(payload, ensure_ascii=False))
+        return payload
+
+    peaks = None
+    if peaks_path and Path(peaks_path).exists():
+        try:
+            raw_peaks = json.loads(Path(peaks_path).read_text(encoding="utf-8"))
+            if isinstance(raw_peaks, dict):
+                peaks = raw_peaks.get("peaks")
+            elif isinstance(raw_peaks, list):
+                peaks = raw_peaks
+        except Exception:
+            peaks = None
+
+    prompt = build_highlight_prompt(sentences, max_clips=max_clips, target_duration=target_duration)
+
+    status = "SUCCESS"
+    candidates = []
+    try:
+        if refiner is None:
+            from .transcript_refiner import TranscriptRefiner
+            refiner = TranscriptRefiner()
+        response = refiner._generate_with_fallback(prompt)
+        raw_text = getattr(response, "text", None)
+        if raw_text is None:
+            raw_text = str(response or "")
+        candidates = _extract_json_array(raw_text)
+    except Exception as e:
+        logger.warning(f"[CLI] Highlight LLM fallback: {summarize_error(e)}")
+        status = "FALLBACK"
+
+    highlights = select_highlights(
+        candidates=candidates,
+        sentences=sentences,
+        peaks=peaks,
+        max_clips=max_clips,
+        target_duration=target_duration,
+    )
+
+    payload = {"status": status, "highlights": highlights}
+    atomic_write_text(Path(output_path), json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
+    return payload
+
+
 def main():
     parser = argparse.ArgumentParser(description="AutoCut AI - SV2 Speech-to-Text & Semantic Segmentation Pipeline")
     parser.add_argument("--input", "-i", default=None, help="Đường dẫn tệp video hoặc audio đầu vào")
@@ -1047,7 +1133,27 @@ def main():
     parser.add_argument("--url", default="", help="Đường dẫn URL video/audio trực tiếp (nếu có)")
     parser.add_argument("--progress-file", default="", help="Đường dẫn tệp JSON ghi tiến độ định kỳ mỗi 5 giây")
 
+    # Cờ sinh AI Highlight Reel (F51)
+    parser.add_argument("--highlight-backend", action="store_true", help="Sinh danh sách đoạn Highlight từ transcript")
+    parser.add_argument("--transcript", default=None, help="Đường dẫn tệp transcript.json đầu vào cho --highlight-backend")
+    parser.add_argument("--peaks", default=None, help="Đường dẫn tệp peaks.json đầu vào (tùy chọn)")
+    parser.add_argument("--max-clips", type=int, default=5, help="Số đoạn Highlight tối đa")
+    parser.add_argument("--target-duration", type=float, default=90.0, help="Tổng thời lượng mục tiêu (giây)")
+
     args = parser.parse_args()
+
+    if args.highlight_backend:
+        if not args.transcript:
+            print("[!] Lỗi: --highlight-backend yêu cầu --transcript <đường_dẫn>")
+            return
+        run_backend_highlights(
+            transcript_path=args.transcript,
+            output_path=args.output or str(PROJECT_ROOT / "cache" / "highlight_result.json"),
+            peaks_path=args.peaks,
+            max_clips=args.max_clips,
+            target_duration=args.target_duration,
+        )
+        return
 
     if args.analyze_backend:
         run_backend_analysis(

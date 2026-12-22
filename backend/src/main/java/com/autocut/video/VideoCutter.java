@@ -10,6 +10,7 @@ import org.springframework.context.annotation.Lazy;
 import org.springframework.stereotype.Service;
 
 import java.io.File;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -33,6 +34,15 @@ import java.util.regex.Pattern;
 public class VideoCutter {
 
     private static final Logger log = LoggerFactory.getLogger(VideoCutter.class);
+
+    /**
+     * Sai số thời lượng tối đa còn chấp nhận cho một clip cắt bằng stream-copy.
+     *
+     * <p>Stream copy chỉ cắt được ở keyframe, nên tệp ra có thể lệch mốc. Một khung
+     * hình ở 30 fps là 0,033 s; để 0,25 s là đủ rộng cho sai số làm tròn của
+     * container mà vẫn bắt được các trường hợp lệch cả giây.
+     */
+    private static final double FAST_COPY_MAX_DEVIATION_SEC = 0.25;
 
     private final VideoProps videoProps;
     private final ConfigService configService;
@@ -780,10 +790,27 @@ public class VideoCutter {
             if (finishedFast && processFast.exitValue() == 0 && outputFile.exists() && outputFile.length() > 0) {
                 long executionTimeMs = System.currentTimeMillis() - startTime;
                 long outputSize = outputFile.length();
-                double durationSec = paddedEnd - paddedStart;
-                log.info("Cắt siêu tốc Stream Copy THÀNH CÔNG: {} (Thời lượng: {}s, Thời gian thực tế: {} ms, Dung lượng: {} bytes)",
-                    outputFile.getName(), durationSec, executionTimeMs, outputSize);
-                return CutResult.success(inputPathStr, outputPathStr, paddedStart, paddedEnd, executionTimeMs, outputSize);
+                double requestedSec = paddedEnd - paddedStart;
+                double actualSec = getOrProbeDuration(outputFile);
+                // Stream copy bám keyframe: tệp thường bắt đầu từ keyframe TRƯỚC mốc
+                // cắt nên dài hơn yêu cầu, mà ffmpeg vẫn trả exit 0. Trước đây chỗ này
+                // lấy luôn `paddedEnd - paddedStart` làm thời lượng báo cáo nên tưởng
+                // thành công: đo thực tế, chọn 12,8 s ra tệp 20,86 s (dư 8 s nội dung
+                // người dùng không chọn) và reel 3 đoạn 57 s ra 76,9 s.
+                if (actualSec > 0 && Math.abs(actualSec - requestedSec) <= FAST_COPY_MAX_DEVIATION_SEC) {
+                    log.info("Cắt siêu tốc Stream Copy THÀNH CÔNG: {} (yêu cầu {}s, thực tế {}s, {} ms, {} bytes)",
+                        outputFile.getName(), requestedSec, actualSec, executionTimeMs, outputSize);
+                    return CutResult.success(inputPathStr, outputPathStr, paddedStart, paddedEnd, executionTimeMs, outputSize);
+                }
+                log.warn("Stream Copy lệch thời lượng (yêu cầu {}s, thực tế {}s) — xoá tệp và re-encode để cắt đúng mốc",
+                        requestedSec, actualSec);
+                try {
+                    Files.deleteIfExists(outputFile.toPath());
+                } catch (IOException ignored) {
+                    // Không xoá được thì bước re-encode bên dưới ghi đè.
+                }
+                // Giá trị vừa đo thuộc bản stream-copy đã bị bỏ; giữ lại là cache bẩn.
+                durationCache.remove(outputPathStr);
             }
 
             if (!finishedFast) {
@@ -859,6 +886,8 @@ public class VideoCutter {
                 log.info("Cắt video thành công: {} (Thời lượng: {}s, encoder={}, thời gian encode: {} ms, tổng: {} ms, dung lượng: {} bytes)",
                     outputFile.getName(), durationSec, encoder, encodeMs, executionTimeMs, outputSize);
 
+                // Tệp vừa được ghi lại: bỏ thời lượng cũ (nếu có) khỏi cache.
+                durationCache.remove(outputPathStr);
                 return CutResult.success(inputPathStr, outputPathStr, paddedStart, paddedEnd, executionTimeMs, outputSize);
 
             } catch (java.io.IOException e) {

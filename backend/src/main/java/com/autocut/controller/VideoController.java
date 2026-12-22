@@ -169,6 +169,80 @@ public class VideoController {
     private final ObjectMapper objectMapper = new ObjectMapper();
     private final ExecutorService exportExecutor = Executors.newFixedThreadPool(4);
     private final Map<String, Map<String, Object>> exportJobs = new ConcurrentHashMap<>();
+    /**
+     * Giữ job xuất đã kết thúc bao lâu trước khi xoá khỏi bộ nhớ.
+     *
+     * <p>Trước đây bảng này chỉ được thêm, không bao giờ xoá: mỗi lần xuất bất đồng bộ
+     * để lại một entry vĩnh viễn, kèm kết quả (có thể là danh sách clip lớn). Chạy lâu
+     * là rò rỉ bộ nhớ tuyến tính theo số lần xuất. Giờ dọn theo tuổi và theo trần số entry.
+     */
+    private static final long EXPORT_JOB_TTL_MS = 3600_000L;   // 1 giờ
+    private static final int EXPORT_JOB_MAX = 200;
+
+    /**
+     * Dọn các job xuất đã kết thúc.
+     *
+     * <p>Chỉ xoá job có {@code _finishedAt} (đã COMPLETED/ERROR). Job đang chạy
+     * (PROCESSING) không bao giờ bị xoá, kể cả khi vượt trần — nếu không, người dùng
+     * đang chờ sẽ mất dấu job của chính mình.
+     *
+     * @param nowMs   thời điểm hiện tại (truyền vào để test được)
+     * @param ttlMs   tuổi tối đa của job đã xong
+     * @param maxSize trần số entry giữ lại
+     * @return số entry đã xoá
+     */
+    static int pruneFinishedExportJobs(Map<String, Map<String, Object>> jobs,
+                                       long nowMs, long ttlMs, int maxSize) {
+        if (jobs == null || jobs.isEmpty()) {
+            return 0;
+        }
+        int removed = 0;
+
+        // 1. Xoá theo tuổi. Dùng iterator để không phụ thuộc loại Map: ConcurrentHashMap
+        //    chịu được remove khi duyệt, HashMap thì không.
+        java.util.Iterator<Map.Entry<String, Map<String, Object>>> it = jobs.entrySet().iterator();
+        while (it.hasNext()) {
+            Map.Entry<String, Map<String, Object>> e = it.next();
+            Object finishedAt = e.getValue() == null ? null : e.getValue().get("_finishedAt");
+            if (finishedAt instanceof Long ts && nowMs - ts > ttlMs) {
+                it.remove();
+                removed++;
+            }
+        }
+
+        // 2. Xoá theo trần: cũ nhất trước, chỉ đụng job đã xong.
+        //    Job không có mốc thời gian (dữ liệu từ bản cũ) coi như cũ nhất.
+        if (jobs.size() > maxSize) {
+            List<String> finishedIds = new ArrayList<>();
+            for (Map.Entry<String, Map<String, Object>> e : jobs.entrySet()) {
+                Map<String, Object> v = e.getValue();
+                String status = v == null ? "" : String.valueOf(v.get("status"));
+                if (!"PROCESSING".equals(status)) {
+                    finishedIds.add(e.getKey());
+                }
+            }
+            finishedIds.sort(java.util.Comparator.comparingLong(id -> {
+                Object ts = jobs.get(id) == null ? null : jobs.get(id).get("_finishedAt");
+                return ts instanceof Long l ? l : Long.MIN_VALUE;
+            }));
+            for (String id : finishedIds) {
+                if (jobs.size() <= maxSize) {
+                    break;
+                }
+                if (jobs.remove(id) != null) {
+                    removed++;
+                }
+            }
+        }
+        return removed;
+    }
+
+    /** Đóng pool xuất khi ứng dụng dừng — trước đây không ai đóng, thread sống tới khi JVM thoát. */
+    @jakarta.annotation.PreDestroy
+    void shutdownExportExecutor() {
+        exportExecutor.shutdownNow();
+    }
+
 
     /**
      * Chuyển {@link JsonNode} của Jackson 2 sang object Java thuần (Map/List/chuỗi/số).
@@ -1042,6 +1116,19 @@ public class VideoController {
             com.autocut.auth.AuthPrincipal principal,
             @RequestBody Map<String, Object> request) {
         requireRoleFeature(principal, com.autocut.auth.RolePermissionCatalog.FEATURE_AI_ANALYZE);
+
+        // Chưa có khoá AI nào thì pipeline Python chắc chắn chết; trước đây người
+        // dùng nhận 502 AI_PIPELINE_FAILED kèm gợi ý "kiểm tra PYTHON_EXE/.venv" —
+        // sai bệnh. Kiểm ngay để trả 400 kèm việc cần làm.
+        if (!isAiAnalysisKeyConfigured()) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "AI_KEY_NOT_CONFIGURED",
+                    "message", "Chưa cấu hình khoá API cho AI. Vào Quản trị → Key API AI để thêm khoá Gemini hoặc Groq, "
+                            + "hoặc đặt GEMINI_API_KEY / GROQ_API_KEY trong backend/.env rồi khởi động lại."
+            ));
+        }
+
         String videoName = (String) request.getOrDefault("videoName", "video.mp4");
 
         String lessonName = (String) request.getOrDefault("lesson", videoName);
@@ -2111,20 +2198,9 @@ public class VideoController {
         }
 
         // 2. Nếu chưa có peaks.json, tìm video nguồn trong uploads để trích xuất và lưu vào peaks.json
-        Path videoPath = null;
-        if (rawVideo != null && !rawVideo.isBlank()) {
-            // F04: resolve thẳng không chặn được đường dẫn tuyệt đối — Path.resolve trả về
-            // chính path tuyệt đối, nên ?video=C:/Windows/win.ini đọc được ngoài uploads.
-            try {
-                Path candidate = SafePaths.resolveWithin(rootFor("uploads"), rawVideo);
-                if (Files.isRegularFile(candidate)) {
-                    videoPath = candidate;
-                }
-            } catch (PathOutsideRootException e) {
-                log.warn("Chặn getPeaks: video nằm ngoài thư mục uploads ('{}'), ip={}",
-                        abbreviate(rawVideo), currentRequestIp());
-            }
-        }
+        // Tên tệp trên đĩa có tiền tố sha256 ("<hash>_ten.mp4") còn /list trả về
+        // tên gốc, nên tra thẳng "uploads/<tên>" luôn trượt với video vừa tải lên.
+        Path videoPath = findUploadedVideo(rawVideo);
 
         if (videoPath != null && Files.exists(videoPath)) {
             WaveformResult result = waveformGenerator.extractPeaksWithCache(videoPath, 10, peaksFile, cacheService, safeLesson);
@@ -2215,6 +2291,45 @@ public class VideoController {
     private static boolean isTruthyFlag(Object val) {
         if (val instanceof Boolean b) return b;
         return val != null && "true".equalsIgnoreCase(String.valueOf(val).trim());
+    }
+
+    /**
+     * Đọc chuỗi không rỗng đầu tiên trong các khoá cho trước.
+     *
+     * <p>Cùng một thứ (tên video) đang có nhiều tên trường tuỳ endpoint và tuỳ
+     * client: {@code /list} trả {@code fileName}, {@code /cut} nhận
+     * {@code video_name}, {@code /render} nhận {@code video}. Nhận hết các biến
+     * thể ở đây để client không phải nhớ từng endpoint dùng tên nào.
+     */
+    private static String readFirstNonBlank(Map<String, Object> payload, String... keys) {
+        for (String key : keys) {
+            Object raw = payload.get(key);
+            if (raw == null) {
+                continue;
+            }
+            String value = String.valueOf(raw).trim();
+            if (!value.isEmpty()) {
+                return value;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Có khoá AI nào dùng được cho pipeline phân tích chưa?
+     *
+     * <p>Pipeline Python chỉ nhận {@code GEMINI_API_KEY} và {@code GROQ_API_KEY}
+     * (xem {@link AiKeyService#applyToPythonEnvironment}); thiếu cả hai thì mọi
+     * lần gọi chắc chắn hỏng, nên chặn sớm thay vì để Python chết rồi báo 502.
+     * Khi {@code aiKeyService} không được nối (unit test dựng controller trực
+     * tiếp) thì bỏ qua kiểm tra — không đủ dữ kiện để kết luận.
+     */
+    private boolean isAiAnalysisKeyConfigured() {
+        if (aiKeyService == null) {
+            return true;
+        }
+        return aiKeyService.resolveKey("gemini").isPresent()
+                || aiKeyService.resolveKey("groq").isPresent();
     }
 
     private static Long parseOptionalVideoId(Object rawVidId) {
@@ -2323,8 +2438,22 @@ public class VideoController {
             Long verifiedVideoId,
             boolean watermark
     ) {
-        String lesson = (String) payload.getOrDefault("lesson", "Bai05_VongLap");
-        String videoName = (String) payload.getOrDefault("video", "vibe_short.mp4");
+        // Không còn default demo ("Bai05_VongLap" / "vibe_short.mp4"): client gửi
+        // thiếu tên video mà vẫn nhận lỗi nhắc tới một tệp nó chưa từng gửi là
+        // thông điệp vô nghĩa. Thiếu thì trả 400 nói rõ thiếu khoá nào.
+        String videoName = readFirstNonBlank(payload, "video", "videoName", "video_name", "fileName", "file_name");
+        if (videoName == null) {
+            return ResponseEntity.badRequest().body(Map.of(
+                    "status", "ERROR",
+                    "error", "MISSING_VIDEO_NAME",
+                    "message", "Thiếu tên video nguồn: gửi 'video' (hoặc 'videoName' / 'fileName') "
+                            + "khớp với tên video đã tải lên."
+            ));
+        }
+        String lesson = readFirstNonBlank(payload, "lesson", "lessonName", "lesson_name");
+        if (lesson == null) {
+            lesson = stripExtension(videoName);
+        }
         String defaultVideoHash = payload.get("videoHash") != null ? String.valueOf(payload.get("videoHash")).trim() : "";
         String defaultVideoUrl = payload.get("videoUrl") != null ? String.valueOf(payload.get("videoUrl")).trim() : "";
         boolean burnSubtitles = isTruthyFlag(payload.get("burnSubtitles"));
@@ -3351,9 +3480,9 @@ public class VideoController {
                     "error", "Không tìm thấy tiến trình export: " + jobId
             ));
         }
-        // Bỏ khoá nội bộ trước khi trả ra ngoài.
+        // Bỏ mọi khoá nội bộ (bắt đầu bằng "_") trước khi trả ra ngoài.
         Map<String, Object> publicJob = new LinkedHashMap<>(job);
-        publicJob.remove("_ownerKey");
+        publicJob.keySet().removeIf(k -> k != null && k.startsWith("_"));
         return ResponseEntity.ok(publicJob);
     }
 
@@ -3366,6 +3495,8 @@ public class VideoController {
         // F02 AD-2: ghi chủ job ngay khi tạo. Không có khoá này thì /export-status
         // không phân biệt được ai được đọc, và mọi job export đều đọc chéo được.
         initial.put("_ownerKey", ownerKey);
+        // Dọn job cũ trước khi thêm job mới: giữ bộ nhớ có trần thay vì lớn dần mãi.
+        pruneFinishedExportJobs(exportJobs, System.currentTimeMillis(), EXPORT_JOB_TTL_MS, EXPORT_JOB_MAX);
         exportJobs.put(jobId, initial);
 
         exportExecutor.submit(() -> {
@@ -3386,6 +3517,7 @@ public class VideoController {
                     }
                     done.put("error", err);
                 }
+                done.put("_finishedAt", System.currentTimeMillis());
                 exportJobs.put(jobId, done);
             } catch (Exception e) {
                 log.error("Lỗi tiến trình export bất đồng bộ {}: {}", jobId, e.getMessage(), e);
@@ -3394,6 +3526,7 @@ public class VideoController {
                 failed.put("_ownerKey", ownerKey);
                 failed.put("status", "ERROR");
                 failed.put("error", e.getMessage() != null ? e.getMessage() : "Lỗi máy chủ khi export");
+                failed.put("_finishedAt", System.currentTimeMillis());
                 exportJobs.put(jobId, failed);
             }
         });
@@ -3914,6 +4047,56 @@ public class VideoController {
         return null;
     }
 
+    /**
+     * Tìm video người dùng đã tải lên theo tên hiển thị.
+     *
+     * <p>Tệp trong {@code uploads/} được đặt tên {@code <sha256>_<tên gốc>} (xem
+     * {@code uploadSample}), còn {@code /api/video/list} trả về {@code fileName}
+     * là tên gốc không kèm hash. Vì vậy tra thẳng {@code uploads/<tên>} luôn
+     * trượt với video vừa tải lên: {@code /peaks} trả 404 và render lặng lẽ rơi
+     * về video mẫu — đúng video nhưng sai nội dung.
+     *
+     * <p>Vẫn dùng {@link SafePaths#resolveWithin} nên tên chứa {@code ../} hoặc
+     * đường dẫn tuyệt đối không thoát được ra ngoài thư mục gốc.
+     */
+    Path findUploadedVideo(String videoName) {
+        if (videoName == null || videoName.isBlank()) {
+            return null;
+        }
+        String wanted = videoName.trim();
+        for (Path base : List.of(rootFor("input"), rootFor("uploads"), outputRoot())) {
+            try {
+                Path exact = SafePaths.resolveWithin(base, wanted);
+                if (Files.isRegularFile(exact)) {
+                    return exact;
+                }
+            } catch (PathOutsideRootException e) {
+                log.warn("Chặn tra video: tên nằm ngoài thư mục lưu trữ ('{}')", abbreviate(wanted));
+                return null;
+            }
+            if (!Files.isDirectory(base)) {
+                continue;
+            }
+            try (var entries = Files.list(base)) {
+                Optional<Path> match = entries
+                        .filter(Files::isRegularFile)
+                        .filter(p -> {
+                            String fname = p.getFileName().toString();
+                            return fname.equals(wanted)
+                                    || fname.endsWith("_" + wanted)
+                                    || fname.replaceFirst("^[0-9a-fA-F]{64}_", "").equals(wanted);
+                        })
+                        .findFirst();
+                if (match.isPresent()) {
+                    return match.get();
+                }
+            } catch (IOException e) {
+                log.warn("Không đọc được thư mục {}: {}", base, e.getMessage());
+            }
+        }
+        return null;
+    }
+
     private String resolveVideoSource(String videoName) {
         if (videoName != null && (videoName.startsWith("http://") || videoName.startsWith("https://"))) {
             return videoName;
@@ -3921,17 +4104,9 @@ public class VideoController {
 
         // 1. Ưu tiên tệp video cục bộ trên đĩa (input/, uploads/) trước để đọc siêu tốc từ SSD
         if (videoName != null && !videoName.isBlank()) {
-            // F04: danh sách cũ có Paths.get(videoName) nên client gửi đường dẫn
-            // tuyệt đối bất kỳ là ffmpeg đọc được tệp đó.
-            for (Path base : List.of(rootFor("input"), rootFor("uploads"), outputRoot())) {
-                try {
-                    Path p = SafePaths.resolveWithin(base, videoName);
-                    if (Files.isRegularFile(p)) {
-                        return p.toString();
-                    }
-                } catch (PathOutsideRootException ignored) {
-                    // Không nằm trong thư mục này thì thử thư mục kế tiếp.
-                }
+            Path found = findUploadedVideo(videoName);
+            if (found != null) {
+                return found.toString();
             }
         }
 
@@ -3953,6 +4128,8 @@ public class VideoController {
             }
         }
 
+        log.warn("Không tìm thấy video '{}' trên đĩa lẫn trong DB — rơi về video mẫu; "
+                + "nếu tên bị sai thì kết quả xuất sẽ là nội dung video mẫu.", abbreviate(String.valueOf(videoName)));
         return "https://pub-603b1f9629e046de80cf86f3f046ca84.r2.dev/autocut/sample_videos/vibe_short.mp4";
     }
 

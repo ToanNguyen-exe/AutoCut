@@ -9,6 +9,7 @@ import {
   hasFeaturePermission,
   normalizeRoleCode,
   togglePermissionKey,
+  arePermissionSetsEqual,
 } from "../src/lib/permissions.ts";
 import {
   isAdminUser,
@@ -68,7 +69,7 @@ test("permissions.ts chuẩn hóa mã role tiếng Việt, kiểm tra quyền hi
   };
   assert.equal(isAdminUser(customSubAdmin), true);
 
-  // Toggle helper
+  // Toggle helper & set equality
   assert.deepEqual(togglePermissionKey(["view_studio"], "view_timeline"), [
     "view_studio",
     "view_timeline",
@@ -76,6 +77,9 @@ test("permissions.ts chuẩn hóa mã role tiếng Việt, kiểm tra quyền hi
   assert.deepEqual(togglePermissionKey(["view_studio", "view_timeline"], "view_studio"), [
     "view_timeline",
   ]);
+  assert.equal(arePermissionSetsEqual(["a", "b"], ["b", "a"]), true);
+  assert.equal(arePermissionSetsEqual(["a", "b"], ["a", "c"]), false);
+  assert.equal(arePermissionSetsEqual(["a"], ["a", "b"]), false);
 });
 
 test("Admin Role API client gọi đúng GET/POST/PUT/DELETE /api/v1/admin/roles với Bearer JWT", async (t) => {

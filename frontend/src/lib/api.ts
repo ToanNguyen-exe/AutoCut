@@ -1,8 +1,8 @@
-import type { SegmentsData, Segment, TranscriptData } from "@/types";
+import type { SegmentsData, Segment, TranscriptData, VideoHighlight } from "@/types";
 import { API_BASE, BACKEND_ORIGIN, apiFetch, getAccessToken, requestAuthTicket } from "./http.ts";
 import type { SubtitleFormat, SubtitleStyle } from "./subtitles.ts";
 
-export { API_BASE };
+export { API_BASE, BACKEND_ORIGIN };
 
 export interface ApiResponse<T> {
   data?: T;
@@ -654,6 +654,39 @@ export interface UploadVideoResponse {
 }
 
 /**
+ * Đọc câu lỗi người đọc hiểu từ phản hồi backend.
+ *
+ * Backend trả `{ status, error, message }`: `error` là mã máy đọc
+ * (AI_KEY_NOT_CONFIGURED, AI_PIPELINE_FAILED, ...), `message` mới là câu nói rõ
+ * việc cần làm. Trước đây chỗ gọi chỉ đọc `error` nên hộp thoại hiện đúng một
+ * dòng mã lỗi, còn phụ đề bên dưới bảo "kiểm tra kết nối hoặc file nguồn" —
+ * sai bệnh khi nguyên nhân là chưa cấu hình khoá AI.
+ */
+export async function readErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const payload = (await res.json()) as {
+      error?: string | { code?: string; message?: string };
+      message?: string;
+    };
+    if (typeof payload?.message === "string" && payload.message.trim()) {
+      return payload.message;
+    }
+    if (typeof payload?.error === "object" && payload?.error?.message) {
+      return payload.error.message;
+    }
+    if (typeof payload?.error === "string" && payload.error.trim()) {
+      return payload.error;
+    }
+  } catch {
+    const text = await res.text().catch(() => "");
+    if (text.trim()) {
+      return text;
+    }
+  }
+  return fallback;
+}
+
+/**
  * Tải file video lên Backend Spring Boot (POST /api/video/upload-sample)
  * Tự động tính SHA-256, đẩy lên Cloudflare R2 (hoặc lưu local fallback),
  * và lưu bản ghi vào Database.
@@ -671,16 +704,7 @@ export async function uploadVideoFile(
     });
 
     if (!res.ok) {
-      let errorMsg = `HTTP ${res.status}: ${res.statusText}`;
-      try {
-        const errJson = (await res.json()) as { error?: string };
-        if (errJson && typeof errJson.error === "string") {
-          errorMsg = errJson.error;
-        }
-      } catch {
-        const errText = await res.text().catch(() => "");
-        if (errText) errorMsg = errText;
-      }
+      const errorMsg = await readErrorMessage(res, `HTTP ${res.status}: ${res.statusText}`);
       throw new Error(errorMsg);
     }
 
@@ -783,16 +807,7 @@ export async function analyzeVideoBackend(payload: {
     });
 
     if (!res.ok) {
-      let errorMsg = `HTTP ${res.status}: ${res.statusText}`;
-      try {
-        const errJson = (await res.json()) as { error?: string };
-        if (errJson && typeof errJson.error === "string") {
-          errorMsg = errJson.error;
-        }
-      } catch {
-        const errText = await res.text().catch(() => "");
-        if (errText) errorMsg = errText;
-      }
+      const errorMsg = await readErrorMessage(res, `HTTP ${res.status}: ${res.statusText}`);
       return {
         error: errorMsg,
         source: "fallback",
@@ -1428,5 +1443,171 @@ export async function saveSegments(
       error: message,
       source: "fallback",
     };
+  }
+}
+
+export interface HighlightsResponse {
+  videoId: number;
+  highlights: VideoHighlight[];
+}
+
+export interface ExportHighlightReelResponse {
+  status: string;
+  videoId: number;
+  clipCount: number;
+  totalDurationSec: number;
+  fileName: string;
+  /** Đường dẫn tải về do backend trả (đã có sẵn các tham số). */
+  downloadUrl?: string;
+  fileSizeBytes?: number;
+}
+
+export function buildVideoHighlightsUrl(videoId: number | string): string {
+  return `${BACKEND_ORIGIN}/api/v1/videos/${videoId}/highlights`;
+}
+
+async function requestHighlightJson<T>(
+  url: string,
+  init: RequestInit,
+  fallbackError: string
+): Promise<ApiResponse<T>> {
+  try {
+    const res = await apiFetch(url, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(init.headers || {}),
+      },
+    });
+    if (!res.ok) {
+      const errBody = (await res.json().catch(() => ({}))) as { message?: string; error?: string };
+      return {
+        error: errBody.message || errBody.error || `HTTP ${res.status}: ${res.statusText}`,
+        source: "fallback",
+        status: res.status,
+      };
+    }
+    const data = (await res.json()) as T;
+    return { data, source: "api", status: res.status };
+  } catch (err) {
+    return {
+      error: err instanceof Error ? err.message : fallbackError,
+      source: "fallback",
+    };
+  }
+}
+
+export function fetchHighlights(videoId: number): Promise<ApiResponse<HighlightsResponse>> {
+  return requestHighlightJson<HighlightsResponse>(
+    buildVideoHighlightsUrl(videoId),
+    { method: "GET", cache: "no-store" },
+    "Không thể tải danh sách Highlight"
+  );
+}
+
+export function generateHighlights(
+  videoId: number,
+  options?: { maxClips?: number; targetDurationSec?: number }
+): Promise<ApiResponse<HighlightsResponse>> {
+  return requestHighlightJson<HighlightsResponse>(
+    `${buildVideoHighlightsUrl(videoId)}/generate`,
+    {
+      method: "POST",
+      body: JSON.stringify({
+        maxClips: options?.maxClips ?? 5,
+        targetDurationSec: options?.targetDurationSec ?? 90,
+      }),
+    },
+    "Không thể tạo AI Highlight"
+  );
+}
+
+export function createHighlight(
+  videoId: number,
+  payload: {
+    title: string;
+    reason?: string;
+    startSec: number;
+    endSec: number;
+    startId?: string;
+    endId?: string;
+  }
+): Promise<ApiResponse<VideoHighlight>> {
+  return requestHighlightJson<VideoHighlight>(
+    buildVideoHighlightsUrl(videoId),
+    { method: "POST", body: JSON.stringify(payload) },
+    "Không thể thêm Highlight"
+  );
+}
+
+export function updateHighlight(
+  videoId: number,
+  highlightId: number,
+  patch: { selected?: boolean; title?: string; startSec?: number; endSec?: number }
+): Promise<ApiResponse<VideoHighlight>> {
+  return requestHighlightJson<VideoHighlight>(
+    `${buildVideoHighlightsUrl(videoId)}/${highlightId}`,
+    { method: "PATCH", body: JSON.stringify(patch) },
+    "Không thể cập nhật Highlight"
+  );
+}
+
+export function deleteHighlight(
+  videoId: number,
+  highlightId: number
+): Promise<ApiResponse<{ status: string; id: number }>> {
+  return requestHighlightJson<{ status: string; id: number }>(
+    `${buildVideoHighlightsUrl(videoId)}/${highlightId}`,
+    { method: "DELETE" },
+    "Không thể xóa Highlight"
+  );
+}
+
+export function exportHighlightReel(
+  videoId: number,
+  outputName?: string
+): Promise<ApiResponse<ExportHighlightReelResponse>> {
+  return requestHighlightJson<ExportHighlightReelResponse>(
+    `${buildVideoHighlightsUrl(videoId)}/export`,
+    {
+      method: "POST",
+      body: JSON.stringify({ outputName: outputName || "highlight_reel.mp4" }),
+    },
+    "Không thể xuất video Highlight Reel"
+  );
+}
+
+/**
+ * Tải tệp Highlight Reel vừa xuất về máy người dùng.
+ *
+ * <p>Backend cần header Authorization nên không thể dùng thẻ <a href> trần —
+ * tải bằng fetch rồi tạo blob URL.
+ */
+export async function downloadHighlightReel(
+  videoId: number,
+  fileName?: string
+): Promise<boolean> {
+  const token = getAccessToken();
+  const params = new URLSearchParams();
+  if (fileName) params.set("fileName", fileName);
+  const query = params.toString();
+  const url = `${buildVideoHighlightsUrl(videoId)}/export/download${query ? `?${query}` : ""}`;
+
+  try {
+    const res = await fetch(url, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) return false;
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    try {
+      triggerBrowserDownload(objectUrl, fileName || "highlight_reel.mp4");
+    } finally {
+      // Thu hồi sau khi trình duyệt kịp bắt đầu tải.
+      setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
+    }
+    return true;
+  } catch {
+    return false;
   }
 }

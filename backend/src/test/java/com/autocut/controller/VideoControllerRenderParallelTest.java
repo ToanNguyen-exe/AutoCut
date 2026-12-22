@@ -128,6 +128,36 @@ class VideoControllerRenderParallelTest {
     }
 
     @Test
+    @DisplayName("/render thiếu tên video trả 400 nói rõ thiếu, không nhắc tới tệp demo")
+    void renderThieuTenVideoTra400() {
+        VideoController controller = controller(cutterThatRecords(new CutRecorder()));
+        Map<String, Object> body = payload();
+        body.remove("video");
+
+        ResponseEntity<?> res = controller.renderSegments(PRINCIPAL, body, false);
+
+        assertEquals(400, res.getStatusCode().value(), "Thiếu tên video phải là 400: " + res.getBody());
+        Map<?, ?> out = (Map<?, ?>) res.getBody();
+        assertEquals("MISSING_VIDEO_NAME", out.get("error"));
+        String message = String.valueOf(out.get("message"));
+        assertTrue(message.contains("video"), "Thông điệp phải nói thiếu tên video: " + message);
+        assertTrue(!message.contains("vibe_short"), "Không được nhắc tới tệp demo: " + message);
+    }
+
+    @Test
+    @DisplayName("/render nhận tên video qua alias fileName (đúng tên /list trả về)")
+    void renderNhanAliasFileName() {
+        VideoController controller = controller(cutterThatRecords(new CutRecorder()));
+        Map<String, Object> body = payload();
+        body.remove("video");
+        body.put("fileName", VIDEO_NAME);
+
+        ResponseEntity<?> res = controller.renderSegments(PRINCIPAL, body, false);
+
+        assertEquals(200, res.getStatusCode().value(), "Alias fileName phải được nhận: " + res.getBody());
+    }
+
+    @Test
     @DisplayName("4 phân đoạn phải được cắt chồng nhau, không tuần tự")
     void renderCutsSegmentsConcurrently() {
         CutRecorder recorder = new CutRecorder();

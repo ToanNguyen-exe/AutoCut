@@ -21,8 +21,8 @@ export const AdminFooter: React.FC<AdminFooterProps> = ({
   const router = useRouter();
 
   return (
-    <footer className="mt-auto border-t border-slate-200/80 dark:border-white/10 bg-white/80 dark:bg-slate-900/80 backdrop-blur-md">
-      <div className="max-w-7xl mx-auto px-4 sm:px-8 py-5 flex flex-col md:flex-row items-start md:items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
+    <footer className="mt-auto border-t border-slate-200/80 dark:border-white/10 bg-white/85 dark:bg-slate-900/85 backdrop-blur-md shrink-0">
+      <div className="w-full px-4 sm:px-6 lg:px-8 py-4 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
         {/* Brand Summary */}
         <div className="flex items-center gap-3">
           <div className="w-8 h-8 rounded-xl bg-slate-900 dark:bg-indigo-600 flex items-center justify-center text-white shrink-0">

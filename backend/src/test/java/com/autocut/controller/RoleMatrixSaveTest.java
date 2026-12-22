@@ -188,6 +188,55 @@ class RoleMatrixSaveTest {
     }
 
     @Test
+    @DisplayName("Người quản lý không tự gỡ được quyền vào khu quản trị khỏi vai trò của chính mình")
+    void managerCannotLockThemselvesOut() throws Exception {
+        String mgrToken = setupAndLoginManager();
+
+        // Bỏ view_admin khỏi QUAN_LY (vai trò của chính người gọi).
+        mvc.perform(put("/api/v1/admin/roles/QUAN_LY")
+                        .header("Authorization", "Bearer " + mgrToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name":"Quan ly","description":"q",
+                                 "visibility":["view_studio"],
+                                 "features":["manage_users_roles"]}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.code").value("CANNOT_LOCK_SELF_OUT"));
+
+        // Bỏ manage_users_roles cũng bị chặn.
+        mvc.perform(put("/api/v1/admin/roles/QUAN_LY")
+                        .header("Authorization", "Bearer " + mgrToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name":"Quan ly","description":"q",
+                                 "visibility":["view_studio","view_admin"],
+                                 "features":[]}
+                                """))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.code").value("CANNOT_LOCK_SELF_OUT"));
+
+        Assertions.assertTrue(featuresOf("QUAN_LY").contains("manage_users_roles"),
+                "manage_users_roles phải còn nguyên: " + featuresOf("QUAN_LY"));
+    }
+
+    @Test
+    @DisplayName("Người quản lý vẫn sửa được vai trò của chính mình khi giữ nguyên quyền quản trị")
+    void managerCanStillEditOwnRoleWhenKeepingAdminAccess() throws Exception {
+        String mgrToken = setupAndLoginManager();
+
+        mvc.perform(put("/api/v1/admin/roles/QUAN_LY")
+                        .header("Authorization", "Bearer " + mgrToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name":"Quan ly (doi ten)","description":"q",
+                                 "visibility":["view_studio","view_admin"],
+                                 "features":["manage_users_roles"]}
+                                """))
+                .andExpect(status().isOk());
+    }
+
+    @Test
     @DisplayName("Người quản lý không thêm được mục hiển thị mình không có")
     void managerCannotAddVisibilityTheyLack() throws Exception {
         String mgrToken = setupAndLoginManager();
