@@ -89,7 +89,9 @@ def build_initial_prompt(
     use_web3 = (domain or "").strip().lower() in ("web3", "blockchain") or bool(
         outline_text and _WEB3_TRIGGER_RE.search(outline_text)
     )
-    domain_vocab = (WEB3_VOCABULARY + CORE_PROGRAMMING_VOCABULARY) if use_web3 else CORE_PROGRAMMING_VOCABULARY
+    domain_vocab = WEB3_VOCABULARY if use_web3 else []
+    if not user_terms and not domain_vocab:
+        return ""
 
     # Kết hợp từ khóa người dùng cung cấp và từ điển chuẩn
     combined_terms: List[str] = []

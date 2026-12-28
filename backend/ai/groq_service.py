@@ -34,6 +34,19 @@ TRANSCRIPTS_DIR = PROJECT_ROOT / "transcripts"
 DEFAULT_GROQ_WHISPER_URL = "https://api.groq.com/openai/v1/audio/transcriptions"
 
 
+def is_hallucinated_segment(seg: Dict[str, Any]) -> bool:
+    """Cờ ảo giác của Whisper: đoạn gần như không có tiếng nói thật hoặc lặp word loop."""
+    try:
+        no_speech_prob = float(seg.get("no_speech_prob") or 0.0)
+    except (TypeError, ValueError):
+        no_speech_prob = 0.0
+    try:
+        compression_ratio = float(seg.get("compression_ratio") or 0.0)
+    except (TypeError, ValueError):
+        compression_ratio = 0.0
+    return no_speech_prob > 0.6 or compression_ratio > 2.4
+
+
 def _resolve_ffmpeg_exe() -> str:
     """Tìm binary ffmpeg (ưu tiên PATH hệ thống, fallback sang imageio-ffmpeg có sẵn trong venv)."""
     configured = os.getenv("FFMPEG_PATH")
@@ -515,6 +528,8 @@ def transcribe_with_groq(
             continue
         # Lọc bỏ các câu watermark/ảo giác vô nghĩa thường gặp trong nhạc nền của Whisper
         if re.search(r"subscribe|hãy đăng ký|ghiền mì gõ", raw_text, re.I) and seg.get("no_speech_prob", 0) > 0.2:
+            continue
+        if is_hallucinated_segment(seg):
             continue
         cleaned_text = correct_domain_terminology(clean_hallucination_and_artifacts(raw_text)).strip()
         if not cleaned_text or len(cleaned_text) < 2:

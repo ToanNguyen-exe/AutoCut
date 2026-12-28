@@ -69,6 +69,21 @@ public class BootstrapAdminRunner implements ApplicationRunner {
     public void run(ApplicationArguments args) {
         ensureBootstrapAdmin();
         adoptOrphanVideos();
+        syncStorageUsage();
+    }
+
+    private void syncStorageUsage() {
+        for (UserEntity user : userRepository.findAll()) {
+            if (user.getId() == null) {
+                continue;
+            }
+            long used = videoRepository.sumFileSizeByOwner(user.getId());
+            long current = user.getStorageUsedBytes() == null ? 0L : user.getStorageUsedBytes();
+            if (current != used) {
+                user.setStorageUsedBytes(used);
+                userRepository.save(user);
+            }
+        }
     }
 
     private void ensureBootstrapAdmin() {
