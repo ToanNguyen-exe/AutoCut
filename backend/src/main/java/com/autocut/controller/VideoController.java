@@ -406,6 +406,28 @@ public class VideoController {
         this.rolePermissionService = rolePermissionService;
     }
 
+    private com.autocut.repository.UserRepository userRepository;
+
+    @Autowired(required = false)
+    public void setUserRepository(com.autocut.repository.UserRepository userRepository) {
+        this.userRepository = userRepository;
+    }
+
+    private void refreshStorageUsed(Long ownerId) {
+        if (ownerId == null || userRepository == null) {
+            return;
+        }
+        try {
+            long used = videoRepository.sumFileSizeByOwner(ownerId);
+            userRepository.findById(ownerId).ifPresent(u -> {
+                u.setStorageUsedBytes(used);
+                userRepository.save(u);
+            });
+        } catch (Exception ex) {
+            log.warn("Không cập nhật được dung lượng đã dùng cho user {}: {}", ownerId, ex.getMessage());
+        }
+    }
+
 
 
     /**
@@ -508,7 +530,13 @@ public class VideoController {
             double realDuration = probeUploadedDuration(localFile);
 
             String publicUrl;
-            String r2Key = "sample_videos/" + hash.substring(0, Math.min(12, hash.length())) + "_" + safeFilename;
+            Long ownerForPath = existingByHash.map(VideoEntity::getOwnerId).orElse(null);
+            if (ownerForPath == null && principal != null) {
+                ownerForPath = principal.userId();
+            }
+            String ownerSegment = ownerForPath != null ? String.valueOf(ownerForPath) : "guest";
+            String extLower = ext.toLowerCase(java.util.Locale.ROOT);
+            String r2Key = "users/" + ownerSegment + "/originals/" + hash + extLower;
 
             // Thử upload lên Cloudflare R2 trước, nếu chưa cấu hình thì dùng link stream cục bộ
             try {
@@ -546,6 +574,8 @@ public class VideoController {
             if (isNewVideo && videoEntity.getId() != null && videoEntity.getOwnerId() != null) {
                 accessService.grantOwner(videoEntity.getId(), videoEntity.getOwnerId());
             }
+
+            refreshStorageUsed(videoEntity.getOwnerId());
 
             // BƯỚC: Khởi tạo file transcript ban đầu (Hướng 1: Tách rời upload khỏi quá trình bóc băng AI đồng bộ)
             String transcriptFile = generateTranscriptForUploadedVideo(safeFilename, hash, realDuration);

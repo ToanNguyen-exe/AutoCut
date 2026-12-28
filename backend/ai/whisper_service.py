@@ -319,7 +319,7 @@ class WhisperTranscriber:
 
         logger.info(f"[CACHE MISS] Chua co cache cho {media_p.name}. Tien hanh boc bang voi Whisper...")
 
-        initial_prompt = build_initial_prompt(effective_outline)
+        initial_prompt = build_initial_prompt(effective_outline) or None
         logger.info(f"Da tao initial_prompt nang cao: '{initial_prompt}'")
 
         transcribe_kwargs = dict(

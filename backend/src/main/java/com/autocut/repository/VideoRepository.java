@@ -31,4 +31,7 @@ public interface VideoRepository extends JpaRepository<VideoEntity, Long> {
      */
     @Query("SELECT v FROM VideoEntity v WHERE v.ownerId IS NULL")
     List<VideoEntity> findOrphans();
+
+    @Query("SELECT COALESCE(SUM(v.fileSize), 0) FROM VideoEntity v WHERE v.ownerId = :ownerId")
+    long sumFileSizeByOwner(@org.springframework.data.repository.query.Param("ownerId") Long ownerId);
 }
