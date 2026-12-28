@@ -188,7 +188,7 @@ class GeminiTranscriber:
             terms_hint = f"Thuật ngữ chuyên ngành trong bài giảng: {', '.join(terms)}" if terms else ""
 
             prompt = f"""
-Bạn là chuyên gia chuyển âm thanh/video bài giảng lập trình tiếng Việt thành văn bản.
+Bạn là chuyên gia chuyển âm thanh/video tiếng Việt thành văn bản.
 NHIỆM VỤ:
 1. Hãy nghe và bóc băng toàn bộ lời nói trong video/audio một cách chính xác tuyệt đối từng câu.
 2. {terms_hint}

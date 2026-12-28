@@ -1330,7 +1330,7 @@ class TranscriptRefiner:
                 f"   Mỗi bài học / chủ đề (topic) KHÔNG ĐƯỢC dài quá {max_min_str} phút ({max_sec} giây). "
                 f"Nếu một chủ đề kiến thức có nội dung dài hơn {max_min_str} phút, BẮT BUỘC phải chia chủ đề đó "
                 "thành nhiều đoạn nhỏ nối tiếp nhau trong cùng section với tiêu đề kèm '(Phần 1)', '(Phần 2)' "
-                f"(ví dụ: 'Khai báo biến (Phần 1)', 'Khai báo biến (Phần 2)'), sao cho mỗi đoạn đều <= {max_sec}s.\n"
+                f"(ví dụ: 'Chủ đề (Phần 1)', 'Chủ đề (Phần 2)'), sao cho mỗi đoạn đều <= {max_sec}s.\n"
                 "   Khung độ dài mục tiêu: ưu tiên mỗi chủ đề khoảng 2–6 phút (hạn chế tách thành nhiều clip nhỏ dưới 90 giây, trừ phần Giới thiệu hoặc Tổng kết)."
             )
         else:
@@ -1345,9 +1345,9 @@ Bạn là chuyên gia phân tích cấu trúc bài giảng video tự động (S
 Dưới đây là bản bóc băng (transcript) của video "{video_name}" (Chủ đề: "{lesson_name}", thời lượng: {window_duration}s), gồm các câu từ {first_id} đến {last_id}.
 {outline_block}
 NHIỆM VỤ:
-1. Tự động nhận diện chủ đề và thể loại nội dung video (ví dụ: bài giảng lập trình, khóa học kiến thức, talkshow hỏi đáp, thuyết trình chuyên đề...).
+1. Tự động nhận diện chủ đề và thể loại nội dung video (ví dụ: bài giảng, khóa học, talkshow hỏi đáp, thuyết trình chuyên đề, video giải trí...). Chỉ dựa vào nội dung transcript thực tế, không giả định video là bài giảng lập trình.
 2. Phân tích cấu trúc video thành các phần lớn (sections) phù hợp từ danh sách nhãn: {section_labels_str}. (Ví dụ: phần giải đáp câu hỏi khán giả/sinh viên dùng nhãn "Hỏi đáp").{drop_hint}
-3. Trong mỗi phần lớn (section), BẮT BUỘC phân chia chi tiết thành các bài học / chủ đề cụ thể (topics) theo từng đơn vị kiến thức mà người nói giảng dạy (ví dụ đối với lập trình: thiết lập môi trường & lệnh đầu tiên, biến & kiểu dữ liệu, toán tử, rẽ nhánh if-else, vòng lặp for, object, function, array, string, DOM, bất đồng bộ, lưu trữ dữ liệu...). Tuyệt đối không được gộp bài giảng dài thành 1-2 đoạn chung chung.
+3. Trong mỗi phần lớn (section), BẮT BUỘC phân chia chi tiết thành các chủ đề cụ thể (topics) theo từng đơn vị nội dung thực tế mà người nói trình bày. Đặt tiêu đề topic bằng chính nội dung được nói trong transcript (không mượn ví dụ mẫu, không đặt tên lập trình nếu video không nói về lập trình). Tuyệt đối không được gộp video dài thành 1-2 đoạn chung chung.
 
 QUY TẮC BẮT BUỘC:
 1. Chủ đề (topic) đầu tiên của section đầu tiên PHẢI có "start_id": "{first_id}".
@@ -1355,7 +1355,7 @@ QUY TẮC BẮT BUỘC:
 3. Các topics phải nối tiếp nhau liên tục theo thứ tự thời gian tăng dần (end_id của topic trước liền kề với start_id của topic sau).
 4. CẢNH BÁO QUAN TRỌNG VỀ MÃ CÂU: "start_id" và "end_id" BẮT BUỘC phải là mã câu ID thực tế có trong danh sách bên dưới (chỉ từ {first_id} đến {last_id}). TUYỆT ĐỐI KHÔNG lấy số giây thời gian (như 828s hay 1330s) để ghép thành mã câu giả!
 5. RANH GIỚI CẮT SẠCH: Câu dẫn chuyển ý sang chủ đề hoặc câu hỏi mới (ví dụ: "Mình sẽ tới phần hỏi đáp...", "Rồi bên phía bạn X có câu hỏi...", "Bây giờ chúng ta sang...", "Cho nên là mình hy vọng...") PHẢI đặt làm "start_id" của chủ đề MỚI, KHÔNG để dính ở cuối chủ đề cũ. Tuyệt đối không chọn "end_id" là câu nối/mở ý còn bỏ lửng (như "Thì.", "Và.", "Là.", "Đầu tiên là.", "Cho nên là.").
-6. "slug" phải là chuỗi không dấu, cách nhau bằng dấu gạch ngang (ví dụ: "bien-va-khoi-tao", "cau-truc-if-else").
+6. "slug" phải là chuỗi không dấu, cách nhau bằng dấu gạch ngang (ví dụ: "mo-dau-va-noi-dung", "chu-de-chinh").
 {duration_rule}
 8. Chỉ trả về JSON thuần túy theo đúng cấu trúc sections và topics sau (thay mọi placeholder <ID_...> bằng mã câu thật trong danh sách):
 
@@ -1365,8 +1365,8 @@ QUY TẮC BẮT BUỘC:
       "label": "Giới thiệu",
       "topics": [
         {{
-          "title": "Tổng quan và mục lục bài giảng",
-          "slug": "tong-quan-va-muc-luc",
+          "title": "Mở đầu và nội dung chính",
+          "slug": "mo-dau-va-noi-dung-chinh",
           "start_id": "{first_id}",
           "end_id": "<ID_KET_THUC_1>"
         }}
@@ -1376,14 +1376,14 @@ QUY TẮC BẮT BUỘC:
       "label": "Lý thuyết",
       "topics": [
         {{
-          "title": "Thiết lập môi trường & Lệnh đầu tiên",
-          "slug": "moi-truong-va-lenh-dau-tien",
+          "title": "Nội dung chính thứ nhất",
+          "slug": "noi-dung-chinh-1",
           "start_id": "<ID_BAT_DAU_2>",
           "end_id": "<ID_KET_THUC_2>"
         }},
         {{
-          "title": "Khai báo và khởi tạo biến",
-          "slug": "bien-va-khoi-tao",
+          "title": "Nội dung chính thứ hai",
+          "slug": "noi-dung-chinh-2",
           "start_id": "<ID_BAT_DAU_3>",
           "end_id": "<ID_KET_THUC_3>"
         }}
@@ -1393,8 +1393,8 @@ QUY TẮC BẮT BUỘC:
       "label": "Tổng kết",
       "topics": [
         {{
-          "title": "Tổng kết và định hướng học tập",
-          "slug": "tong-ket-bai-giang",
+          "title": "Tổng kết nội dung",
+          "slug": "tong-ket-noi-dung",
           "start_id": "<ID_BAT_DAU_CUOI>",
           "end_id": "{last_id}"
         }}
